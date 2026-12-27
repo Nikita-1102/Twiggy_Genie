@@ -66,17 +66,32 @@ button:disabled { opacity: 0.5; cursor: default; }
 }
 .layout > section, .layout aside section { margin-bottom: 1rem; }
 
-#messages { list-style: none; margin: 0 0 1rem; padding: 0; min-height: 8rem; }
-#messages li {
-  padding: 0.55rem 0.75rem;
-  border-radius: 0.5rem;
-  margin-bottom: 0.5rem;
-  max-width: 92%;
-  white-space: pre-wrap;
+#messages {
+  list-style: none; margin: 0 0 1rem; padding: 0; min-height: 8rem;
+  display: flex; flex-direction: column; gap: 0.5rem;
 }
-#messages li.user { background: #dcebe4; margin-left: auto; }
-#messages li.agent { background: var(--wash); border: 1px solid var(--line); }
-#messages li.system { color: var(--error); background: #fdeef0; }
+#messages li {
+  /* Bubble sizes to its text; only long replies wrap (capped below). */
+  width: fit-content;
+  max-width: 85%;
+  padding: 0.6rem 0.8rem;
+  border-radius: 0.6rem;
+  line-height: 1.55;
+  white-space: pre-wrap;
+  overflow-wrap: break-word;
+}
+#messages li.user {
+  background: #dcebe4; align-self: flex-end;
+  border-bottom-right-radius: 0.2rem;
+}
+#messages li.agent {
+  background: var(--wash); border: 1px solid var(--line);
+  align-self: flex-start; max-width: 88%;
+  border-bottom-left-radius: 0.2rem;
+}
+#messages li.system {
+  color: var(--error); background: #fdeef0; align-self: flex-start;
+}
 
 #chat-form { display: flex; gap: 0.5rem; align-items: end; flex-wrap: wrap; }
 #chat-form label { flex-basis: 100%; }
