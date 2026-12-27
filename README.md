@@ -216,6 +216,10 @@ platform before provisioning):
 Configuration changes take effect on process restart. Rollback is redeploying
 the previous commit; schema changes are additive-only.
 
+## Development and AI usage
+
+AI tools were used for frontend development and testing.
+
 ## Assumptions and limitations
 
 - Order lifecycle is a deterministic **simulator** (ACCEPTED +10s, PREPARING
