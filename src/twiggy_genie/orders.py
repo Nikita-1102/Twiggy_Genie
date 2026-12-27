@@ -40,8 +40,11 @@ def _cart_hash(user_id: int, restaurant_id: str, items: list[dict], total: int) 
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
-def _active_cart(cur, user_id: int) -> dict | None:
-    cur.execute("SELECT * FROM carts WHERE user_id = %s AND status = 'ACTIVE'", (user_id,))
+def _active_cart(cur, user_id: int, *, for_update: bool = False) -> dict | None:
+    sql = "SELECT * FROM carts WHERE user_id = %s AND status = 'ACTIVE'"
+    if for_update:
+        sql += " FOR UPDATE"
+    cur.execute(sql, (user_id,))
     return cur.fetchone()
 
 
@@ -53,7 +56,9 @@ def preview_order(user: dict, acknowledge_budget: bool = False) -> dict:
     """Snapshot the active cart into a confirmation (or ask about budget first)."""
     with get_connection() as conn:
         with conn.cursor(row_factory=dict_row) as cur:
-            cart = _active_cart(cur, user["id"])
+            # Lock the cart so simultaneous preview requests cannot mint two
+            # different confirmations for the same cart (double-order race).
+            cart = _active_cart(cur, user["id"], for_update=True)
             if cart is None or cart["restaurant_id"] is None:
                 raise CommerceError("CART_EMPTY", "Cart is empty; add items before preview.")
             items = _cart_snapshot(cur, cart["id"])
@@ -86,18 +91,28 @@ def preview_order(user: dict, acknowledge_budget: bool = False) -> dict:
                     "message": "Total is above the budget limit; please confirm again before ordering.",
                 }
 
-            confirmation_id = str(uuid.uuid4())
+            cart_hash = _cart_hash(user["id"], cart["restaurant_id"], items, total)
             cur.execute(
-                """
-                INSERT INTO confirmations (id, user_id, cart_id, cart_hash, total, expires_at)
-                VALUES (%s, %s, %s, %s, %s, now() + (%s || ' minutes')::interval)
-                RETURNING expires_at
-                """,
-                (confirmation_id, user["id"], cart["id"],
-                 _cart_hash(user["id"], cart["restaurant_id"], items, total),
-                 total, CONFIRMATION_TTL_MINUTES),
+                "SELECT id, expires_at FROM confirmations WHERE cart_id = %s AND cart_hash = %s "
+                "AND used_at IS NULL AND expires_at > now() ORDER BY created_at DESC LIMIT 1",
+                (cart["id"], cart_hash),
             )
-            expires_at = cur.fetchone()["expires_at"]
+            existing = cur.fetchone()
+            if existing is not None:
+                confirmation_id = existing["id"]
+                expires_at = existing["expires_at"]
+            else:
+                confirmation_id = str(uuid.uuid4())
+                cur.execute(
+                    """
+                    INSERT INTO confirmations (id, user_id, cart_id, cart_hash, total, expires_at)
+                    VALUES (%s, %s, %s, %s, %s, now() + (%s || ' minutes')::interval)
+                    RETURNING expires_at
+                    """,
+                    (confirmation_id, user["id"], cart["id"], cart_hash,
+                     total, CONFIRMATION_TTL_MINUTES),
+                )
+                expires_at = cur.fetchone()["expires_at"]
             return {
                 "requires_reconfirmation": False,
                 "confirmation_id": confirmation_id,

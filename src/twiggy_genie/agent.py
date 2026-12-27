@@ -22,8 +22,23 @@ from twiggy_genie.commerce import CommerceError
 from twiggy_genie.database import get_connection
 from twiggy_genie.llm import Slots
 
-_CONFIRM_WORDS = {"yes", "confirm", "ok", "okay", "haan", "ha", "yes please", "please confirm", "place order", "go ahead", "sure", "bilkul"}
-_DENY_WORDS = {"no", "deny", "cancel", "stop", "nahi", "nahin", "nope", "no thanks", "do not place", "dont place"}
+_CONFIRM_WORDS = {
+    "yes", "yeah", "yep", "yup", "sure", "ok", "okay", "ok then", "okay then",
+    "confirm", "confirmed", "haan", "ha", "bilkul", "theek", "theek hai",
+    "yes please", "yes confirm", "yes please confirm", "yes place it",
+    "please confirm", "place order", "place it", "go ahead",
+}
+_DENY_WORDS = {
+    "no", "nope", "nah", "nahi", "nahin", "deny", "cancel", "stop",
+    "no thanks", "no thank you", "no please", "please dont", "please dont place",
+    "do not", "do not place", "dont", "dont place", "not now", "hold on",
+}
+
+
+def _shortcut_word(text: str | None) -> str:
+    """Normalise a short confirmation/denial so punctuation never forces an LLM call."""
+    t = re.sub(r"['’]", "", (text or "").lower())
+    return re.sub(r"[\s,.!]+", " ", t).strip()
 
 # Reply language follows the user's language this turn: distinctive roman
 # Hindi words (or Devanagari script) -> Hinglish, plain English words ->
@@ -347,7 +362,7 @@ def run_turn(user: dict, state: dict | None, text: str, extract_fn) -> dict:
         }
 
     awaiting = state.get("awaiting")
-    word = (text or "").strip().lower().strip(".! ")
+    word = _shortcut_word(text)
     lang = _detect_language(text, state.get("lang") if isinstance(state.get("lang"), str) else None)
     state["lang"] = lang
 

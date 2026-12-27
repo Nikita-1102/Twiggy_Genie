@@ -11,6 +11,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from twiggy_genie import agent, auth, commerce, orders
+from twiggy_genie.commerce import CommerceError
 from twiggy_genie.app import app
 from twiggy_genie.database import get_connection
 from twiggy_genie.llm import ExtractResult, LLMUnavailable, Slots, _groq_schema, extract_slots
@@ -718,3 +719,110 @@ def test_budget_ack_wording_distinguishes_hard_limit_from_profile_budget():
                         FakeExtractor([dosa_slots(quantity=8, max_total=None)]))
     assert t2["state"]["awaiting"] == "budget_ack"
     assert "your budget limit and the ₹2,000 order limit" in t2["reply"]
+
+
+# --- hidden cases: shortcut recall, whitespace, price change, concurrency, usual -
+
+def test_multiword_confirm_and_deny_shortcuts_without_extraction():
+    for word in ("yes please confirm", "Yes, place it", "yeah", "go ahead", "ok then", "YES."):
+        user = make_user()
+        fake = FakeExtractor([dosa_slots()])
+        t1 = agent.run_turn(user, {}, "order a dosa", fake)
+        t2 = agent.run_turn(user, t1["state"], word, fake)
+        assert fake.calls == 1 and t2["order"]["status"] == "PLACED", word
+
+    for word in ("no thank you", "No, thanks!", "please don't", "dont place", "not now"):
+        user = make_user()
+        fake = FakeExtractor([dosa_slots()])
+        t1 = agent.run_turn(user, {}, "order a dosa", fake)
+        t2 = agent.run_turn(user, t1["state"], word, fake)
+        assert fake.calls == 1 and t2["order"] is None and orders.list_orders(user) == [], word
+        assert t2["state"]["awaiting"] is None
+
+
+def test_whitespace_only_input_clarifies_without_side_effects():
+    user = make_user()
+    fake = FakeExtractor([Slots(intent="unclear")])
+    t = agent.run_turn(user, {}, "   \n ", fake)
+    assert fake.calls == 1 and t["state"]["awaiting"] == "clarify"
+    assert "?" in t["reply"] and t["cart"]["items"] == [] and t["order"] is None
+
+
+def test_price_change_since_preview_is_rejected():
+    user = make_user()
+    commerce.add_to_cart(user, "D0001", 1)
+    cid = orders.preview_order(user)["confirmation_id"]
+    with get_connection() as conn:
+        conn.execute(
+            "UPDATE cart_items SET unit_price = unit_price + 10 "
+            "WHERE cart_id = (SELECT id FROM carts WHERE user_id = %s AND status = 'ACTIVE')",
+            (user["id"],),
+        )
+    with pytest.raises(CommerceError) as exc:
+        orders.place_order(user, cid)
+    assert exc.value.code == "CART_CHANGED_SINCE_PREVIEW"
+
+    # Agent re-previews instead of placing a cart whose price changed after preview.
+    fresh = make_user()
+    fake = FakeExtractor([dosa_slots()])
+    t1 = agent.run_turn(fresh, {}, "order a dosa", fake)
+    assert t1["state"]["awaiting"] == "confirm"
+    with get_connection() as conn:
+        conn.execute(
+            "UPDATE cart_items SET unit_price = unit_price + 10 "
+            "WHERE cart_id = (SELECT id FROM carts WHERE user_id = %s AND status = 'ACTIVE')",
+            (fresh["id"],),
+        )
+    t2 = agent.run_turn(fresh, t1["state"], "yes", fake)
+    assert t2["order"] is None and "changed after the preview" in t2["reply"]
+    assert t2["state"]["awaiting"] == "confirm"
+
+
+def test_concurrent_double_yes_places_only_one_order():
+    import threading
+
+    user = make_user()
+    fake = FakeExtractor([dosa_slots()])
+    t1 = agent.run_turn(user, {}, "order a dosa", fake)
+    assert t1["state"]["awaiting"] == "confirm"
+    barrier = threading.Barrier(2)
+    results: list[dict] = []
+
+    def place():
+        barrier.wait()
+        results.append(agent.run_turn(user, dict(t1["state"]), "yes", FakeExtractor([])))
+
+    threads = [threading.Thread(target=place) for _ in range(2)]
+    for th in threads:
+        th.start()
+    for th in threads:
+        th.join(timeout=30)
+    assert not any(th.is_alive() for th in threads)
+    assert len(results) == 2
+    assert sum(r["order"] is not None for r in results) == 1
+    assert len(orders.list_orders(user)) == 1
+
+
+def test_usual_over_budget_requires_second_yes():
+    user = make_user(budget=None)
+    fake = FakeExtractor([dosa_slots(quantity=8, max_total=None)])
+    t1 = agent.run_turn(user, {}, "order 8 dosas", fake)
+    t2 = agent.run_turn(user, t1["state"], "yes", fake)
+    assert t2["order"]["total"] == 2744
+
+    usual_fake = FakeExtractor([])
+    t3 = agent.run_turn(user, {}, "order my usual", usual_fake)
+    assert usual_fake.calls == 0 and t3["state"]["awaiting"] == "budget_ack"
+    assert t3["order"] is None and len(orders.list_orders(user)) == 1
+    t4 = agent.run_turn(user, t3["state"], "yes", usual_fake)
+    assert t4["order"]["status"] == "PLACED" and len(orders.list_orders(user)) == 2
+
+
+def test_usual_blocked_when_cart_has_other_restaurant():
+    user = make_user()
+    place_one(user)  # D0001 from R001
+    other = next(d for d in commerce.search_dishes(user) if d["restaurant_id"] != "R001")
+    commerce.add_to_cart(user, other["id"], 1)
+    t = agent.run_turn(user, {}, "order my usual", FakeExtractor([]))
+    assert t["order"] is None and [i["dish_id"] for i in t["cart"]["items"]] == [other["id"]]
+    assert "another restaurant" in t["reply"] and t["state"]["awaiting"] is None
