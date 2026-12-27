@@ -23,7 +23,7 @@ from twiggy_genie.database import get_connection
 from twiggy_genie.llm import Slots
 
 _CONFIRM_WORDS = {"yes", "confirm", "ok", "okay", "haan", "ha", "yes please", "please confirm", "place order", "go ahead", "sure", "bilkul"}
-_DENY_WORDS = {"no", "deny", "cancel", "stop", "nahi", "no thanks", "do not place", "dont place"}
+_DENY_WORDS = {"no", "deny", "cancel", "stop", "nahi", "nahin", "nope", "no thanks", "do not place", "dont place"}
 
 _ALLERGEN_MAP = {
     "peanut": "peanut", "peanuts": "peanut",
@@ -335,8 +335,13 @@ def run_turn(user: dict, state: dict | None, text: str, extract_fn) -> dict:
 
     if slots.intent in ("track", "cancel_order"):
         oid = slots.order_id or state.get("last_order_id")
-        if oid is None:
+        try:
+            oid_int = int(oid) if oid is not None else None
+        except (TypeError, ValueError):
+            return finish("Order id samajh nahi aaya — sahi order id batao, main wahi track/cancel kar dunga.")
+        if oid_int is None:
             return finish("Kaunsa order? Order id batao, main wahi track/cancel kar dunga.")
+        oid = oid_int
         try:
             if slots.intent == "track":
                 tracked = orders.track_order(user, int(oid))

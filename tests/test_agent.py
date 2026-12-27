@@ -416,3 +416,23 @@ def test_impossible_eta_and_spice_via_agent_adds_nothing():
     t = agent.run_turn(user, {}, "mild biryani in 10 minutes", fake)
     assert t["cart"]["items"] == [] and t["order"] is None
     assert "safe dish nahi mili" in t["reply"]
+
+
+def test_deny_variants_place_nothing():
+    for word in ("nahi", "nahin", "nope"):
+        user = make_user()
+        fake = FakeExtractor([dosa_slots()])
+        t1 = agent.run_turn(user, {}, "order a dosa", fake)
+        t2 = agent.run_turn(user, t1["state"], word, fake)
+        assert t2["order"] is None and orders.list_orders(user) == [], word
+        assert t2["state"]["awaiting"] is None and t2["cart"]["items"] \
+            and t2["cart"]["items"][0]["dish_id"] == "D0001"
+
+
+def test_track_unknown_and_tampered_order_id_are_graceful():
+    user = make_user()
+    missing = agent.run_turn(user, {}, "track 999999999", FakeExtractor([Slots(intent="track", order_id=999999999)]))
+    assert "ORDER_NOT_FOUND" in missing["reply"]
+    tampered_state = {"awaiting": None, "last_order_id": "not-a-number"}
+    bad = agent.run_turn(user, tampered_state, "track it", FakeExtractor([Slots(intent="track")]))
+    assert "order id" in bad["reply"].lower() and bad["order"] is None
