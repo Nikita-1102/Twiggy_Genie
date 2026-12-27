@@ -252,7 +252,7 @@ def test_cart_changed_since_preview_is_not_placed():
     commerce.update_cart_item(user, "D0001", 2)  # cart edited via another surface after preview
     t2 = agent.run_turn(user, t1["state"], "yes", fake)
     assert t2["order"] is None and orders.list_orders(user) == []
-    assert "badal gaya" in t2["reply"] and "686" in t2["reply"]
+    assert "changed after the preview" in t2["reply"] and "686" in t2["reply"]
     t3 = agent.run_turn(user, t2["state"], "yes", fake)
     assert t3["order"]["total"] == 686
 
@@ -274,7 +274,7 @@ def test_other_city_dish_id_is_not_silently_substituted():
     fake = FakeExtractor([Slots(intent="order", dish_id=mumbai_dish_id, quantity=1)])
     turn = agent.run_turn(user, {}, "order that dish", fake)
     assert turn["cart"]["items"] == [] and turn["state"]["awaiting"] is None
-    assert "available nahi" in turn["reply"]
+    assert "not available in your city" in turn["reply"]
 
 
 def test_unknown_restaurant_is_not_auto_substituted():
@@ -291,7 +291,7 @@ def test_tiny_text_budget_cap_finds_no_safe_dish():
     fake = FakeExtractor([dosa_slots(max_total=10, dish_id=None)])
     turn = agent.run_turn(user, {}, "dosa under 10 rupees", fake)
     assert turn["cart"]["items"] == [] and turn["state"]["awaiting"] is None
-    assert "safe dish nahi mili" in turn["reply"]
+    assert "No safe dish" in turn["reply"]
 
 
 def test_http_llm_unavailable_is_503_and_changes_nothing(monkeypatch):
@@ -337,7 +337,7 @@ def test_track_and_cancel_via_agent_and_repeat_cancel_is_graceful():
     assert f"#{oid}" in tracked["reply"] and "PLACED" in tracked["reply"]
 
     cancelled = agent.run_turn(user, {}, f"cancel {oid}", FakeExtractor([Slots(intent="cancel_order", order_id=oid)]))
-    assert "cancel ho gaya" in cancelled["reply"]
+    assert "cancelled" in cancelled["reply"]
 
     again = agent.run_turn(user, {}, f"cancel {oid}", FakeExtractor([Slots(intent="cancel_order", order_id=oid)]))
     assert "ORDER_NOT_CANCELLABLE" in again["reply"]  # graceful, no crash/500
@@ -354,7 +354,7 @@ def test_remove_item_flow_and_remove_from_empty_cart():
 
     empty = agent.run_turn(user, {}, "remove dosa",
                            FakeExtractor([Slots(intent="remove_item", dish_query="dosa")]))
-    assert empty["cart"]["items"] == [] and "khaali" in empty["reply"]
+    assert empty["cart"]["items"] == [] and "empty" in empty["reply"]
 
 
 def test_clarify_continuation_merges_pending_slots():
@@ -419,7 +419,7 @@ def test_impossible_eta_and_spice_via_agent_adds_nothing():
                                 max_eta_minutes=10, quantity=1, max_total=None)])
     t = agent.run_turn(user, {}, "mild biryani in 10 minutes", fake)
     assert t["cart"]["items"] == [] and t["order"] is None
-    assert "safe dish nahi mili" in t["reply"]
+    assert "No safe dish" in t["reply"]
 
 
 def test_deny_variants_place_nothing():
@@ -564,3 +564,46 @@ def test_jain_profile_refuses_non_jain_dish_e2e():
     t = agent.run_turn(user, {}, "order mysore masala dosa", fake)
     assert t["cart"]["items"] == []
     assert "DIET_CONFLICT" in t["reply"] and t["state"]["awaiting"] == "alternative_approval"
+
+
+# --- reply language: English in -> English out, Hinglish in -> Hinglish out -----
+
+def test_language_detection():
+    assert agent._detect_language("order something spicy under 300") == "en"
+    assert agent._detect_language("please give me a dosa") == "en"
+    assert agent._detect_language("mujhe dosa order karna hai") == "hinglish"
+    assert agent._detect_language("kuch spicy lao, budget 300 hai") == "hinglish"
+    assert agent._detect_language("मुझे डोसा चाहिए") == "hinglish"  # Devanagari script
+    assert agent._detect_language("yes", fallback="hinglish") == "hinglish"  # bare yes keeps prior language
+    assert agent._detect_language("yes") == "en"  # no prior language -> English default
+
+
+def test_english_turn_gets_english_reply():
+    user = make_user()
+    fake = FakeExtractor([dosa_slots()])
+    t1 = agent.run_turn(user, {}, "order a dosa", fake)
+    assert "Added:" in t1["reply"] and "Shall I place it?" in t1["reply"]
+    assert "Place kar dun" not in t1["reply"]
+    t2 = agent.run_turn(user, t1["state"], "yes", fake)
+    assert t2["order"]["status"] == "PLACED" and "Order placed!" in t2["reply"]
+
+
+def test_hinglish_turn_gets_hinglish_reply_even_on_bare_yes():
+    user = make_user()
+    fake = FakeExtractor([dosa_slots()])
+    t1 = agent.run_turn(user, {}, "mujhe dosa order karna hai", fake)
+    assert "Add kar diya:" in t1["reply"] and "Place kar dun?" in t1["reply"]
+    t2 = agent.run_turn(user, t1["state"], "yes", fake)  # bare yes keeps Hinglish from turn 1
+    assert t2["order"]["status"] == "PLACED" and "Order place ho gaya!" in t2["reply"]
+
+
+def test_hinglish_refusal_and_english_clarify_wording():
+    _, dish_name, allergen = allergen_dish()
+    user = make_user(allergens=[allergen])
+    fake = FakeExtractor([Slots(intent="order", dish_query=dish_name, quantity=1)])
+    t = agent.run_turn(user, {}, f"{dish_name} order karna hai", fake)
+    assert "ALLERGEN_CONFLICT" in t["reply"] and "order nahi kar sakta" in t["reply"]
+
+    fresh = make_user()
+    vague = agent.run_turn(fresh, {}, "something nice", FakeExtractor([Slots(intent="unclear")]))
+    assert "Tell me a bit more" in vague["reply"] and "batao" not in vague["reply"]

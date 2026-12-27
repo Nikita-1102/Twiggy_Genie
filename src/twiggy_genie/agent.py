@@ -25,6 +25,40 @@ from twiggy_genie.llm import Slots
 _CONFIRM_WORDS = {"yes", "confirm", "ok", "okay", "haan", "ha", "yes please", "please confirm", "place order", "go ahead", "sure", "bilkul"}
 _DENY_WORDS = {"no", "deny", "cancel", "stop", "nahi", "nahin", "nope", "no thanks", "do not place", "dont place"}
 
+# Reply language follows the user's language this turn: distinctive roman
+# Hindi words (or Devanagari script) -> Hinglish, plain English words ->
+# English, and a bare "yes"/dish name keeps the previous turn's language.
+_HINGLISH_TOKENS = {
+    "hai", "hain", "hoon", "kya", "mujhe", "mera", "meri", "mere", "tum",
+    "tumhara", "tumhari", "nahi", "nahin", "haan", "kar", "kardo", "karna",
+    "karun", "karo", "karke", "kuch", "batao", "bata", "chahiye", "khana",
+    "kha", "lao", "dun", "diya", "gaya", "hoga", "hogi", "mat", "bilkul",
+    "theek", "aur", "mein", "ka", "ki", "ke", "ko", "se", "bhi", "yeh", "woh",
+}
+# Note: bare "yes"/"no" are deliberately absent — a one-word confirmation
+# keeps the previous turn's language instead of forcing English.
+_ENGLISH_TOKENS = {
+    "confirm", "please", "the", "a", "an", "something",
+    "order", "track", "cancel", "remove", "change", "make", "it", "under",
+    "for", "with", "without", "my", "me", "i", "want", "need", "give",
+}
+
+
+def _detect_language(text: str | None, fallback: str | None = None) -> str:
+    raw = text or ""
+    if any("\u0900" <= ch <= "\u097f" for ch in raw):  # Devanagari script
+        return "hinglish"
+    tokens = re.findall(r"[a-z]+", raw.lower())
+    if any(t in _HINGLISH_TOKENS for t in tokens):
+        return "hinglish"
+    if any(t in _ENGLISH_TOKENS for t in tokens):
+        return "en"
+    return fallback if fallback in ("en", "hinglish") else "en"
+
+
+def _msg(lang: str, *, en: str, hinglish: str) -> str:
+    return en if lang == "en" else hinglish
+
 _ALLERGEN_MAP = {
     "peanut": "peanut", "peanuts": "peanut",
     "tree nut": "tree_nut", "tree nuts": "tree_nut", "treenut": "tree_nut",
@@ -86,9 +120,9 @@ def _trace(trace: list, tool: str, status: str, summary: str) -> None:
     trace.append({"tool": tool, "status": status, "summary": summary})
 
 
-def _cart_lines(cart: dict) -> str:
+def _cart_lines(cart: dict, lang: str = "en") -> str:
     if not cart.get("items"):
-        return "cart khaali hai"
+        return _msg(lang, en="cart is empty", hinglish="cart khaali hai")
     return ", ".join(f"{i['name']} x{i['quantity']}" for i in cart["items"])
 
 
@@ -107,71 +141,82 @@ def _cart_signature(cart: dict) -> list:
     ]
 
 
-def _preview_and_ask(eff: dict, state: dict, trace: list, prefix: str, cart: dict) -> str:
+def _preview_and_ask(eff: dict, state: dict, trace: list, prefix: str, cart: dict, lang: str = "en") -> str:
     try:
         preview = orders.preview_order(eff, acknowledge_budget=False)
     except CommerceError as exc:
         _trace(trace, "preview_order", "error", exc.code)
         state["awaiting"] = None
-        return f"{prefix}Preview nahi ban paya ({exc.code}): {exc.message}"
+        return prefix + _msg(lang,
+                              en=f"Could not create a preview ({exc.code}): {exc.message}",
+                              hinglish=f"Preview nahi ban paya ({exc.code}): {exc.message}")
     _trace(trace, "preview_order", "ok", f"total={preview['total']}")
     _store_effective(state, eff)
     state["preview_signature"] = _cart_signature(cart)
     if preview.get("requires_reconfirmation"):
         state["awaiting"] = "budget_ack"
-        return (
-            f"{prefix}Total ₹{preview['total']} hai — ye budget limit ke upar hai. "
-            "Ek baar phir confirm kar do ('yes' bolo), tabhi order place hoga."
-        )
+        return prefix + _msg(lang,
+                              en=(f"Total is ₹{preview['total']} — that is above your budget limit. "
+                                  "Please confirm once more ('yes'), and only then will the order be placed."),
+                              hinglish=(f"Total ₹{preview['total']} hai — ye budget limit ke upar hai. "
+                                        "Ek baar phir confirm kar do ('yes' bolo), tabhi order place hoga."))
     state["awaiting"] = "confirm"
-    return (
-        f"{prefix}Cart: {_cart_lines(cart)}. Total ₹{preview['total']}, "
-        f"ETA ~{preview['eta_minutes']} min. Place kar dun? 'Yes' bol do."
-    )
+    return prefix + _msg(lang,
+                          en=(f"Cart: {_cart_lines(cart, lang)}. Total ₹{preview['total']}, "
+                              f"ETA ~{preview['eta_minutes']} min. Shall I place it? Say 'Yes'."),
+                          hinglish=(f"Cart: {_cart_lines(cart, lang)}. Total ₹{preview['total']}, "
+                                    f"ETA ~{preview['eta_minutes']} min. Place kar dun? 'Yes' bol do."))
 
 
-def _place_flow(eff: dict, state: dict, trace: list, acknowledge: bool) -> tuple[str, dict | None]:
+def _place_flow(eff: dict, state: dict, trace: list, acknowledge: bool, lang: str = "en") -> tuple[str, dict | None]:
     stored_sig = state.get("preview_signature")
     if stored_sig is None:
         # Awaiting confirmation but no shown preview on record (tampered/legacy
         # state): fail closed — show a fresh preview and ask again, never place.
         _trace(trace, "decide", "error", "preview_signature_missing")
-        reply = _preview_and_ask(eff, state, trace, "Pehle preview confirm karo. ", _safe_cart(eff))
+        prefix = _msg(lang, en="Please confirm the preview first. ", hinglish="Pehle preview confirm karo. ")
+        reply = _preview_and_ask(eff, state, trace, prefix, _safe_cart(eff), lang)
         return reply, None
     if stored_sig != _cart_signature(_safe_cart(eff)):
         # Cart changed since the shown preview (e.g. edited via MCP/REST):
         # never place a different cart than the one the user confirmed.
         _trace(trace, "decide", "error", "cart_changed_since_preview")
-        reply = _preview_and_ask(eff, state, trace, "Cart preview ke baad badal gaya hai. ", _safe_cart(eff))
+        prefix = _msg(lang, en="Your cart changed after the preview. ",
+                      hinglish="Cart preview ke baad badal gaya hai. ")
+        reply = _preview_and_ask(eff, state, trace, prefix, _safe_cart(eff), lang)
         return reply, None
     try:
         preview = orders.preview_order(eff, acknowledge_budget=acknowledge)
     except CommerceError as exc:
         _trace(trace, "preview_order", "error", exc.code)
         state["awaiting"] = None
-        return f"Order confirm nahi ho paya ({exc.code}): {exc.message}", None
+        return _msg(lang, en=f"Could not confirm the order ({exc.code}): {exc.message}",
+                    hinglish=f"Order confirm nahi ho paya ({exc.code}): {exc.message}"), None
     if preview.get("requires_reconfirmation"):
         _trace(trace, "preview_order", "ok", "requires_reconfirmation")
         _store_effective(state, eff)
         state["awaiting"] = "budget_ack"
-        return (
-            f"Total ₹{preview['total']} budget limit ke upar hai — ek baar phir 'yes' bolo, "
-            "tabhi main budget acknowledge karke order place karunga."
-        ), None
+        return _msg(lang,
+                    en=(f"Total ₹{preview['total']} is above your budget limit — say 'yes' once more, "
+                        "and I will acknowledge the budget and place the order."),
+                    hinglish=(f"Total ₹{preview['total']} budget limit ke upar hai — ek baar phir 'yes' bolo, "
+                              "tabhi main budget acknowledge karke order place karunga.")), None
     _trace(trace, "preview_order", "ok", f"total={preview['total']}")
     try:
         order = orders.place_order(eff, preview["confirmation_id"])
     except CommerceError as exc:
         _trace(trace, "place_order", "error", exc.code)
         state["awaiting"] = None
-        return f"Order place nahi ho paya ({exc.code}): {exc.message}", None
+        return _msg(lang, en=f"Could not place the order ({exc.code}): {exc.message}",
+                    hinglish=f"Order place nahi ho paya ({exc.code}): {exc.message}"), None
     _trace(trace, "place_order", "ok", f"order_id={order['id']}")
     state["awaiting"] = None
     state["last_order_id"] = order["id"]
-    return (
-        f"Order place ho gaya! Order #{order['id']}, total ₹{order['total']}, "
-        f"status {order['status']}, ETA ~{order['eta_minutes']} min."
-    ), order
+    return _msg(lang,
+                en=(f"Order placed! Order #{order['id']}, total ₹{order['total']}, "
+                    f"status {order['status']}, ETA ~{order['eta_minutes']} min."),
+                hinglish=(f"Order place ho gaya! Order #{order['id']}, total ₹{order['total']}, "
+                          f"status {order['status']}, ETA ~{order['eta_minutes']} min.")), order
 
 
 def _find_unsafe_matches(eff: dict, slots: Slots) -> list[tuple[dict, str]]:
@@ -257,6 +302,13 @@ def run_turn(user: dict, state: dict | None, text: str, extract_fn) -> dict:
 
     awaiting = state.get("awaiting")
     word = (text or "").strip().lower().strip(".! ")
+    lang = _detect_language(text, state.get("lang") if isinstance(state.get("lang"), str) else None)
+    state["lang"] = lang
+
+    def denied_reply() -> str:
+        return _msg(lang,
+                    en="Okay, I have not placed the order. Your cart is unchanged — tell me if you need anything else.",
+                    hinglish="Theek hai, order place nahi kiya. Cart waise hi rakha hai — kuch aur chahiye to batao.")
 
     # Deterministic short-circuit for yes/no while we are waiting on the user.
     if awaiting in ("confirm", "budget_ack", "alternative_approval") and word in _DENY_WORDS:
@@ -264,7 +316,7 @@ def run_turn(user: dict, state: dict | None, text: str, extract_fn) -> dict:
         state.pop("pending_slots", None)
         state.pop("proposed_dish_id", None)
         _trace(trace, "decide", "ok", "user_denied")
-        return finish("Theek hai, order place nahi kiya. Cart waise hi rakha hai — kuch aur chahiye to batao.")
+        return finish(denied_reply())
 
     if awaiting == "alternative_approval" and word in _CONFIRM_WORDS:
         pending = _slots_from_state(state.get("pending_slots"))
@@ -275,7 +327,9 @@ def run_turn(user: dict, state: dict | None, text: str, extract_fn) -> dict:
             state["awaiting"] = None
             state.pop("pending_slots", None)
             state.pop("proposed_dish_id", None)
-            return finish("Safe alternative ka record clear nahi hai — kya khana hai, dobara batao.")
+            return finish(_msg(lang,
+                               en="I don't have a clear record of the safe alternative — tell me again what you'd like to eat.",
+                               hinglish="Safe alternative ka record clear nahi hai — kya khana hai, dobara batao."))
         eff = _effective_from_state(user, state)
         qty = min(20, max(1, pending.quantity or 1))
         try:
@@ -284,15 +338,17 @@ def run_turn(user: dict, state: dict | None, text: str, extract_fn) -> dict:
         except CommerceError as exc:
             _trace(trace, "add_to_cart", "error", exc.code)
             state["awaiting"] = None
-            return finish(f"Alternative add nahi ho paya ({exc.code}): {exc.message}")
+            return finish(_msg(lang, en=f"Could not add the alternative ({exc.code}): {exc.message}",
+                               hinglish=f"Alternative add nahi ho paya ({exc.code}): {exc.message}"))
         state.pop("proposed_dish_id", None)
         state.pop("pending_slots", None)
-        reply = _preview_and_ask(eff, state, trace, "Safe alternative add kar diya. ", cart)
+        prefix = _msg(lang, en="Safe alternative added. ", hinglish="Safe alternative add kar diya. ")
+        reply = _preview_and_ask(eff, state, trace, prefix, cart, lang)
         return finish(reply)
 
     if awaiting in ("confirm", "budget_ack") and word in _CONFIRM_WORDS:
         eff = _effective_from_state(user, state)
-        reply, order = _place_flow(eff, state, trace, acknowledge=(awaiting == "budget_ack"))
+        reply, order = _place_flow(eff, state, trace, acknowledge=(awaiting == "budget_ack"), lang=lang)
         return finish(reply)
 
     # 1. Understand: structured extraction only.
@@ -325,56 +381,75 @@ def run_turn(user: dict, state: dict | None, text: str, extract_fn) -> dict:
     if slots.intent == "confirm":
         if state.get("awaiting") in ("confirm", "budget_ack"):
             eff = _effective_from_state(user, state)
-            reply, order = _place_flow(eff, state, trace, awaiting == "budget_ack")
+            reply, order = _place_flow(eff, state, trace, awaiting == "budget_ack", lang=lang)
             return finish(reply)
         cart = _safe_cart(user)
         if not cart["items"]:
-            return finish("Confirm karne ke liye pehle cart me kuch add karo — kya khana hai?")
-        return finish(_preview_and_ask(eff, state, trace, "", cart))
+            return finish(_msg(lang,
+                               en="Add something to your cart first before confirming — what would you like to eat?",
+                               hinglish="Confirm karne ke liye pehle cart me kuch add karo — kya khana hai?"))
+        return finish(_preview_and_ask(eff, state, trace, "", cart, lang))
 
     if slots.intent == "deny":
         state["awaiting"] = None
         _trace(trace, "decide", "ok", "user_denied")
-        return finish("Theek hai, order place nahi kiya. Cart waise hi rakha hai — kuch aur chahiye to batao.")
+        return finish(denied_reply())
 
     if slots.intent == "unclear" or (
         slots.intent == "order" and not (slots.dish_query or slots.cuisine or slots.restaurant_name or slots.dish_id)
     ):
-        return finish(_clarify(state, slots, trace,
-                                "Thoda aur batao — kya khana hai? Dish ya cuisine ka naam, quantity, "
-                                "aur budget bata do, main safe options dhundhta hoon.")[0])
+        return finish(_clarify(state, slots, trace, _msg(lang,
+                                en=("Tell me a bit more — what would you like to eat? Name a dish or cuisine, "
+                                    "the quantity and your budget, and I'll find safe options."),
+                                hinglish=("Thoda aur batao — kya khana hai? Dish ya cuisine ka naam, quantity, "
+                                          "aur budget bata do, main safe options dhundhta hoon.")))[0])
 
     if slots.intent in ("edit_quantity", "remove_item"):
         cart = _safe_cart(user)
         if not cart["items"]:
             state["awaiting"] = None
-            return finish("Cart khaali hai — pehle kuch add karo, phir change kar sakte ho.")
+            return finish(_msg(lang, en="Your cart is empty — add something first, then you can change it.",
+                               hinglish="Cart khaali hai — pehle kuch add karo, phir change kar sakte ho."))
         target = _resolve_cart_item(cart, slots)
         if target is None:
-            return finish(_clarify(state, slots, trace, "Cart me kaunsi item change karun? Item ka naam batao.")[0])
+            return finish(_clarify(state, slots, trace, _msg(lang,
+                                    en="Which item in your cart should I change? Tell me its name.",
+                                    hinglish="Cart me kaunsi item change karun? Item ka naam batao."))[0])
         if slots.intent == "edit_quantity" and slots.quantity is None:
-            return finish(_clarify(state, slots, trace, f"{target['name']} ki quantity kitni kar dun?")[0])
+            return finish(_clarify(state, slots, trace, _msg(lang,
+                                    en=f"What quantity of {target['name']} should I make it?",
+                                    hinglish=f"{target['name']} ki quantity kitni kar dun?"))[0])
         qty = 0 if slots.intent == "remove_item" else min(20, max(0, slots.quantity or 1))
         try:
             cart = commerce.update_cart_item(eff, target["dish_id"], qty)
             _trace(trace, "update_cart_item", "ok", f"dish_id={target['dish_id']} qty={qty}")
         except CommerceError as exc:
             _trace(trace, "update_cart_item", "error", exc.code)
-            return finish(f"Cart update nahi ho paya ({exc.code}): {exc.message}")
+            return finish(_msg(lang, en=f"Could not update your cart ({exc.code}): {exc.message}",
+                               hinglish=f"Cart update nahi ho paya ({exc.code}): {exc.message}"))
         if not cart["items"]:
             state["awaiting"] = None
-            return finish("Item hata diya, cart khaali hai.")
-        verb = "Item hata diya." if slots.intent == "remove_item" else f"Quantity update ho gayi: {target['name']} x{qty}."
-        return finish(_preview_and_ask(eff, state, trace, verb + " ", cart))
+            return finish(_msg(lang, en="Item removed, your cart is empty.",
+                               hinglish="Item hata diya, cart khaali hai."))
+        if slots.intent == "remove_item":
+            verb = _msg(lang, en="Item removed.", hinglish="Item hata diya.")
+        else:
+            verb = _msg(lang, en=f"Quantity updated: {target['name']} x{qty}.",
+                        hinglish=f"Quantity update ho gayi: {target['name']} x{qty}.")
+        return finish(_preview_and_ask(eff, state, trace, verb + " ", cart, lang))
 
     if slots.intent in ("track", "cancel_order"):
         oid = slots.order_id or state.get("last_order_id")
         try:
             oid_int = int(oid) if oid is not None else None
         except (TypeError, ValueError):
-            return finish("Order id samajh nahi aaya — sahi order id batao, main wahi track/cancel kar dunga.")
+            return finish(_msg(lang,
+                               en="I couldn't understand that order id — tell me the correct order id and I'll track/cancel exactly that one.",
+                               hinglish="Order id samajh nahi aaya — sahi order id batao, main wahi track/cancel kar dunga."))
         if oid_int is None:
-            return finish("Kaunsa order? Order id batao, main wahi track/cancel kar dunga.")
+            return finish(_msg(lang,
+                               en="Which order? Tell me the order id and I'll track/cancel exactly that one.",
+                               hinglish="Kaunsa order? Order id batao, main wahi track/cancel kar dunga."))
         oid = oid_int
         try:
             if slots.intent == "track":
@@ -383,10 +458,12 @@ def run_turn(user: dict, state: dict | None, text: str, extract_fn) -> dict:
                 return finish(f"Order #{tracked['id']}: status {tracked['status']}, total ₹{tracked['total']}, ETA ~{tracked['eta_minutes']} min.")
             cancelled = orders.cancel_order(user, int(oid))
             _trace(trace, "cancel_order", "ok", f"order_id={oid}")
-            return finish(f"Order #{cancelled['id']} cancel ho gaya.")
+            return finish(_msg(lang, en=f"Order #{cancelled['id']} cancelled.",
+                               hinglish=f"Order #{cancelled['id']} cancel ho gaya."))
         except CommerceError as exc:
             _trace(trace, slots.intent, "error", exc.code)
-            return finish(f"Ye nahi ho paya ({exc.code}): {exc.message}")
+            return finish(_msg(lang, en=f"That didn't work ({exc.code}): {exc.message}",
+                               hinglish=f"Ye nahi ho paya ({exc.code}): {exc.message}"))
 
     # intent == "order": search (safe only) -> add -> preview -> wait for yes.
     qty = min(20, max(1, slots.quantity or 1))
@@ -403,7 +480,9 @@ def run_turn(user: dict, state: dict | None, text: str, extract_fn) -> dict:
         if not any(r["id"] == slots.dish_id for r in results):
             _trace(trace, "decide", "error", "dish_not_available")
             state["awaiting"] = None
-            return finish("Wo dish tumhari city me available nahi hai, ya tumhare profile ke hisaab se safe nahi hai — kuch aur batao.")
+            return finish(_msg(lang,
+                               en="That dish is not available in your city, or it isn't safe for your profile — tell me something else.",
+                               hinglish="Wo dish tumhari city me available nahi hai, ya tumhare profile ke hisaab se safe nahi hai — kuch aur batao."))
     if slots.restaurant_name:
         matched = [r for r in results if slots.restaurant_name.lower() in (r.get("restaurant_name") or "").lower()]
         if matched:
@@ -416,21 +495,26 @@ def run_turn(user: dict, state: dict | None, text: str, extract_fn) -> dict:
             if alt:
                 state["awaiting"] = "alternative_approval"
                 state["proposed_dish_id"] = alt["id"]
-                return finish(
-                    f"'{slots.restaurant_name}' me is request ke liye koi safe dish nahi mili. "
-                    f"Safe alternative: {alt['name']} ({alt.get('restaurant_name')}, ₹{alt['price']}). "
-                    "Ye add kar dun? 'Yes' bolo."
-                )
+                return finish(_msg(lang,
+                    en=(f"No safe dish for this request at '{slots.restaurant_name}'. "
+                        f"Safe alternative: {alt['name']} ({alt.get('restaurant_name')}, ₹{alt['price']}). "
+                        "Shall I add it? Say 'Yes'."),
+                    hinglish=(f"'{slots.restaurant_name}' me is request ke liye koi safe dish nahi mili. "
+                              f"Safe alternative: {alt['name']} ({alt.get('restaurant_name')}, ₹{alt['price']}). "
+                              "Ye add kar dun? 'Yes' bolo.")))
             state["awaiting"] = None
-            return finish(f"'{slots.restaurant_name}' me is request ke liye koi safe dish nahi mili — kuch aur try karo?")
+            return finish(_msg(lang,
+                               en=f"No safe dish for this request at '{slots.restaurant_name}' — try something else?",
+                               hinglish=f"'{slots.restaurant_name}' me is request ke liye koi safe dish nahi mili — kuch aur try karo?"))
 
     chosen = next((r for r in results if not slots.max_total or r["price"] * qty <= slots.max_total), None)
     if results and chosen is None:
         _trace(trace, "decide", "ok", "over_text_budget_cap")
-        return finish(
-            f"Safe options mile, lekin koi bhi tumhare ₹{slots.max_total} budget cap ke andar "
-            f"quantity {qty} ke saath nahi aa raha. Budget badhao ya quantity kam karo to main phir dhundhta hoon."
-        )
+        return finish(_msg(lang,
+            en=(f"Safe options are available, but none fits your ₹{slots.max_total} budget cap "
+                f"with quantity {qty}. Increase the budget or reduce the quantity and I'll look again."),
+            hinglish=(f"Safe options mile, lekin koi bhi tumhare ₹{slots.max_total} budget cap ke andar "
+                      f"quantity {qty} ke saath nahi aa raha. Budget badhao ya quantity kam karo to main phir dhundhta hoon.")))
 
     if chosen is None:
         unsafe = _find_unsafe_matches(eff, slots)
@@ -439,30 +523,42 @@ def run_turn(user: dict, state: dict | None, text: str, extract_fn) -> dict:
         state["pending_slots"] = slots_dump
         if unsafe:
             dish, reason = unsafe[0]
-            why = ("is me tumhare allergen wala ingredient hai" if reason == "ALLERGEN_CONFLICT"
-                   else "ye tumhari diet ke hisaab se theek nahi hai")
+            if lang == "en":
+                why = ("it contains an ingredient from your allergen list" if reason == "ALLERGEN_CONFLICT"
+                       else "it doesn't fit your diet")
+                refuse = f"Sorry, I can't order {dish['name']} — {why} ({reason}). "
+            else:
+                why = ("is me tumhare allergen wala ingredient hai" if reason == "ALLERGEN_CONFLICT"
+                       else "ye tumhari diet ke hisaab se theek nahi hai")
+                refuse = f"Sorry, {dish['name']} order nahi kar sakta — {why} ({reason}). "
             _trace(trace, "decide", "ok", f"refuse:{reason}")
             if alt:
                 state["awaiting"] = "alternative_approval"
                 state["proposed_dish_id"] = alt["id"]
-                return finish(
-                    f"Sorry, {dish['name']} order nahi kar sakta — {why} ({reason}). "
-                    f"Safe alternative: {alt['name']} ({alt.get('restaurant_name')}, ₹{alt['price']}). "
-                    "Ye add kar dun? 'Yes' bolo."
-                )
+                return finish(refuse + _msg(lang,
+                    en=(f"Safe alternative: {alt['name']} ({alt.get('restaurant_name')}, ₹{alt['price']}). "
+                        "Shall I add it? Say 'Yes'."),
+                    hinglish=(f"Safe alternative: {alt['name']} ({alt.get('restaurant_name')}, ₹{alt['price']}). "
+                              "Ye add kar dun? 'Yes' bolo.")))
             state["awaiting"] = None
-            return finish(f"Sorry, {dish['name']} order nahi kar sakta — {why} ({reason}). Iske liye koi safe alternative abhi nahi mila.")
+            return finish(refuse + _msg(lang,
+                en="I couldn't find a safe alternative for this right now.",
+                hinglish="Iske liye koi safe alternative abhi nahi mila."))
         _trace(trace, "decide", "ok", "no_safe_dish")
         if alt:
             state["awaiting"] = "alternative_approval"
             state["proposed_dish_id"] = alt["id"]
-            return finish(
-                f"Is request ke liye {eff['city']} me koi safe dish nahi mili. "
-                f"Safe option: {alt['name']} ({alt.get('restaurant_name')}, ₹{alt['price']}). "
-                "Ye add kar dun? 'Yes' bolo."
-            )
+            return finish(_msg(lang,
+                en=(f"No safe dish for this request in {eff['city']}. "
+                    f"Safe option: {alt['name']} ({alt.get('restaurant_name')}, ₹{alt['price']}). "
+                    "Shall I add it? Say 'Yes'."),
+                hinglish=(f"Is request ke liye {eff['city']} me koi safe dish nahi mili. "
+                          f"Safe option: {alt['name']} ({alt.get('restaurant_name')}, ₹{alt['price']}). "
+                          "Ye add kar dun? 'Yes' bolo.")))
         state["awaiting"] = None
-        return finish(f"Is request ke liye {eff['city']} me koi safe dish nahi mili — kuch aur try karo?")
+        return finish(_msg(lang,
+                           en=f"No safe dish for this request in {eff['city']} — try something else?",
+                           hinglish=f"Is request ke liye {eff['city']} me koi safe dish nahi mili — kuch aur try karo?"))
 
     try:
         cart = commerce.add_to_cart(eff, chosen["id"], qty)
@@ -470,9 +566,11 @@ def run_turn(user: dict, state: dict | None, text: str, extract_fn) -> dict:
     except CommerceError as exc:
         _trace(trace, "add_to_cart", "error", exc.code)
         state["awaiting"] = None
-        return finish(
-            f"Add nahi kar paya ({exc.code}): {exc.message} "
-            "Cart me pehle se kuch aur hai to use clear karke dobara try karo."
-        )
-    prefix = f"Add kar diya: {chosen['name']} x{qty} (₹{chosen['price']}). "
-    return finish(_preview_and_ask(eff, state, trace, prefix, cart))
+        return finish(_msg(lang,
+            en=(f"Could not add it ({exc.code}): {exc.message} "
+                "If something else is already in your cart, clear it and try again."),
+            hinglish=(f"Add nahi kar paya ({exc.code}): {exc.message} "
+                      "Cart me pehle se kuch aur hai to use clear karke dobara try karo.")))
+    prefix = _msg(lang, en=f"Added: {chosen['name']} x{qty} (₹{chosen['price']}). ",
+                  hinglish=f"Add kar diya: {chosen['name']} x{qty} (₹{chosen['price']}). ")
+    return finish(_preview_and_ask(eff, state, trace, prefix, cart, lang))
