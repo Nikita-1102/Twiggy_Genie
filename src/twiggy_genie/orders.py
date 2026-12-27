@@ -243,6 +243,29 @@ def list_orders(user: dict) -> list[dict]:
             return out
 
 
+def last_order_items(user: dict) -> list[dict]:
+    """Items of the user's most recent non-cancelled order ([] if none yet).
+
+    Preference memory (Step 13): the agent's "my usual" repeats this combo.
+    Items come back as the JSONB snapshot stored at place time
+    ([{dish_id, name, quantity, unit_price}]).
+    """
+    with get_connection() as conn:
+        with conn.cursor(row_factory=dict_row) as cur:
+            cur.execute("SELECT * FROM orders WHERE user_id = %s ORDER BY placed_at DESC", (user["id"],))
+            for order in cur.fetchall():
+                if _materialise(cur, order) == "CANCELLED":
+                    continue
+                items = order.get("items") or []
+                if isinstance(items, str):
+                    import json
+
+                    items = json.loads(items)
+                if items:
+                    return [dict(i) for i in items]
+            return []
+
+
 def cancel_order(user: dict, order_id: int) -> dict:
     with get_connection() as conn:
         with conn.cursor(row_factory=dict_row) as cur:

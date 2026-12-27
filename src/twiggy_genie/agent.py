@@ -44,6 +44,36 @@ _ENGLISH_TOKENS = {
 }
 
 
+# Preference memory (Step 13): deterministic "usual" phrases — no extraction
+# needed, and no order is ever invented for a user with no history.
+_USUAL_PHRASES = (
+    "my usual", "usual order", "the usual", "my regular", "mera usual",
+    "wahi order", "wahi repeat", "repeat my", "repeat kar do", "order again",
+    "same as last", "same again", "hamesha wala", "phir se wahi", "wahi lao",
+)
+
+
+def _is_usual_request(text: str | None) -> bool:
+    t = re.sub(r"\s+", " ", (text or "").lower())
+    return any(p in t for p in _USUAL_PHRASES)
+
+
+def _dish_rows(dish_ids: list[str]) -> dict[str, dict]:
+    """Stored dish + restaurant rows for pre-validating a usual combo."""
+    ids = sorted({d for d in dish_ids if d})
+    if not ids:
+        return {}
+    with get_connection() as conn:
+        with conn.cursor(row_factory=dict_row) as cur:
+            cur.execute(
+                "SELECT d.*, r.name AS restaurant_name, r.city AS restaurant_city, "
+                "r.is_open AS restaurant_open FROM dishes d "
+                "JOIN restaurants r ON r.id = d.restaurant_id WHERE d.id = ANY(%s)",
+                (ids,),
+            )
+            return {r["id"]: dict(r) for r in cur.fetchall()}
+
+
 def _detect_language(text: str | None, fallback: str | None = None) -> str:
     raw = text or ""
     if any("\u0900" <= ch <= "\u097f" for ch in raw):  # Devanagari script
@@ -350,6 +380,85 @@ def run_turn(user: dict, state: dict | None, text: str, extract_fn) -> dict:
         eff = _effective_from_state(user, state)
         reply, order = _place_flow(eff, state, trace, acknowledge=(awaiting == "budget_ack"), lang=lang)
         return finish(reply)
+
+    # Preference memory: "order my usual" repeats the last non-cancelled
+    # order's combo — but only after re-validating every item against the
+    # CURRENT profile/city/open state (a usual can go stale). No history ->
+    # clarify, never invent.
+    if _is_usual_request(text):
+        eff = effective_user(user, None, None)
+        hist = orders.last_order_items(eff)
+        if not hist:
+            q = _msg(lang,
+                     en="You haven't placed an order with me yet, so I don't have a 'usual' for you yet. What would you like to order?",
+                     hinglish="Tumne abhi tak koi order place nahi kiya, isliye tumhara 'usual' mere paas nahi hai. Kya order karna chahoge?")
+            return finish(_clarify(state, Slots(intent="unclear"), trace, q)[0])
+        rows = _dish_rows([i["dish_id"] for i in hist])
+        fail_item, fail_code = None, None
+        for item in hist:
+            row = rows.get(item["dish_id"])
+            if row is None:
+                fail_item, fail_code = item, "DISH_NOT_FOUND"
+            elif row.get("restaurant_city") != eff.get("city"):
+                fail_item, fail_code = item, "CITY_MISMATCH"
+            elif not row.get("restaurant_open"):
+                fail_item, fail_code = item, "RESTAURANT_CLOSED"
+            else:
+                reason = commerce.exclusion_reason(row, eff)
+                if reason:
+                    fail_item, fail_code = item, reason
+            if fail_item:
+                break
+        if fail_item:
+            slots_u = Slots(intent="order", dish_query=fail_item.get("name"),
+                            quantity=fail_item.get("quantity") or 1)
+            alt = _safe_alternative(eff, slots_u)
+            _trace(trace, "decide", "ok", f"refuse:{fail_code}")
+            if lang == "en":
+                why = {"ALLERGEN_CONFLICT": "it contains an ingredient from your allergen list",
+                       "DIET_CONFLICT": "it doesn't fit your diet"}.get(
+                           fail_code, "it isn't available right now")
+                refuse = f"Sorry, your usual ({fail_item.get('name')}) can't be ordered right now — {why} ({fail_code}). "
+            else:
+                why = {"ALLERGEN_CONFLICT": "is me tumhare allergen wala ingredient hai",
+                       "DIET_CONFLICT": "ye tumhari diet ke hisaab se theek nahi hai"}.get(
+                           fail_code, "abhi available nahi hai")
+                refuse = f"Sorry, tumhara usual ({fail_item.get('name')}) abhi order nahi ho sakta — {why} ({fail_code}). "
+            if alt:
+                _store_effective(state, eff)
+                state["pending_slots"] = slots_u.model_dump()
+                state["awaiting"] = "alternative_approval"
+                state["proposed_dish_id"] = alt["id"]
+                return finish(refuse + _msg(lang,
+                    en=(f"Safe alternative: {alt['name']} ({alt.get('restaurant_name')}, ₹{alt['price']}). "
+                        "Shall I add it? Say 'Yes'."),
+                    hinglish=(f"Safe alternative: {alt['name']} ({alt.get('restaurant_name')}, ₹{alt['price']}). "
+                              "Ye add kar dun? 'Yes' bolo.")))
+            return finish(refuse + _msg(lang,
+                en="I couldn't find a safe alternative for this right now.",
+                hinglish="Iske liye koi safe alternative abhi nahi mila."))
+        cart_now = _safe_cart(eff)
+        first_restaurant = rows[hist[0]["dish_id"]].get("restaurant_id")
+        if cart_now.get("items") and cart_now.get("restaurant_id") != first_restaurant:
+            return finish(_msg(lang,
+                en="Your cart already has items from another restaurant — clear it first, then I'll add your usual.",
+                hinglish="Cart me pehle se dusre restaurant ki items hain — pehle use clear karo, phir tumhara usual add karunga."))
+        try:
+            cart = cart_now
+            for item in hist:
+                qty = min(20, max(1, item.get("quantity") or 1))
+                cart = commerce.add_to_cart(eff, item["dish_id"], qty)
+                _trace(trace, "add_to_cart", "ok", f"dish_id={item['dish_id']}")
+        except CommerceError as exc:
+            _trace(trace, "add_to_cart", "error", exc.code)
+            return finish(_msg(lang,
+                en=f"Could not add your usual ({exc.code}): {exc.message} "
+                   "If something else is already in your cart, clear it and try again.",
+                hinglish=f"Tumhara usual add nahi ho paya ({exc.code}): {exc.message} "
+                         "Cart me pehle se kuch aur hai to use clear karke dobara try karo."))
+        combo = ", ".join(f"{i['name']} x{i.get('quantity') or 1}" for i in hist)
+        prefix = _msg(lang, en=f"Your usual added: {combo}. ", hinglish=f"Tumhara usual add kar diya: {combo}. ")
+        return finish(_preview_and_ask(eff, state, trace, prefix, cart, lang))
 
     # 1. Understand: structured extraction only.
     cart_now = _safe_cart(user)

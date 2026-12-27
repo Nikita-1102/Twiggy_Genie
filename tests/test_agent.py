@@ -615,6 +615,48 @@ def test_hinglish_turn_gets_hinglish_reply_even_on_bare_yes():
     assert t2["order"]["status"] == "PLACED" and "Order place ho gaya!" in t2["reply"]
 
 
+def test_usual_for_new_user_asks_instead_of_inventing():
+    user = make_user()
+    fake = FakeExtractor([])  # deterministic phrase: extraction must not be called
+    turn = agent.run_turn(user, {}, "order my usual", fake)
+    assert fake.calls == 0
+    assert turn["state"]["awaiting"] == "clarify" and "?" in turn["reply"]
+    assert "haven't placed an order" in turn["reply"]
+    assert turn["cart"]["items"] == [] and turn["order"] is None
+
+    hi = agent.run_turn(make_user(), {}, "mera usual order kar do", FakeExtractor([]))
+    assert "'usual' mere paas nahi hai" in hi["reply"] and hi["state"]["awaiting"] == "clarify"
+
+
+def test_usual_repeats_last_order_then_places():
+    user = make_user()
+    oid = place_one(user)  # D0001 x1, placed via agent
+    assert orders.last_order_items(user)[0]["dish_id"] == "D0001"
+    fake = FakeExtractor([])
+    t = agent.run_turn(user, {"last_order_id": oid}, "order my usual", fake)
+    assert fake.calls == 0
+    assert t["state"]["awaiting"] == "confirm"
+    assert t["cart"]["items"][0]["dish_id"] == "D0001"
+    assert "Your usual added" in t["reply"]
+    t2 = agent.run_turn(user, t["state"], "yes", fake)
+    assert t2["order"]["status"] == "PLACED" and len(orders.list_orders(user)) == 2
+
+
+def test_stale_usual_is_refused_with_safe_alternative():
+    dish_id, dish_name, allergen = allergen_dish()
+    user = make_user(allergens=[])  # clean profile places the dish once
+    fake = FakeExtractor([Slots(intent="order", dish_id=dish_id, dish_query=dish_name, quantity=1)])
+    t1 = agent.run_turn(user, {}, f"order {dish_name}", fake)
+    t1 = agent.run_turn(user, t1["state"], "yes", fake)
+    assert t1["order"]["status"] == "PLACED"
+
+    forbidding = dict(user, allergens=[allergen])  # profile now forbids the usual
+    t = agent.run_turn(forbidding, {}, "order my usual", FakeExtractor([]))
+    assert t["state"]["awaiting"] == "alternative_approval"
+    assert "ALLERGEN_CONFLICT" in t["reply"] and dish_name in t["reply"]
+    assert t["cart"]["items"] == [] and len(orders.list_orders(user)) == 1  # nothing blindly re-added
+
+
 def test_hinglish_refusal_and_english_clarify_wording():
     _, dish_name, allergen = allergen_dish()
     user = make_user(allergens=[allergen])
