@@ -10,8 +10,10 @@ from typing import Annotated, Literal
 from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response
 from pydantic import BaseModel, EmailStr, Field
 
-from twiggy_genie import auth, commerce, orders
+from twiggy_genie import agent, auth, commerce, orders
 from twiggy_genie.commerce import CommerceError
+from twiggy_genie.llm import LLMUnavailable
+from twiggy_genie.llm import extract_slots as llm_extract_slots
 from twiggy_genie.mcp_server import lifespan as mcp_lifespan
 from twiggy_genie.mcp_server import mcp_app
 from twiggy_genie.security import hash_password, verify_password
@@ -296,6 +298,21 @@ def track(order_id: int, user: CurrentUser) -> dict:
 @app.post("/api/orders/{order_id}/cancel")
 def cancel(order_id: int, user: CurrentUser) -> dict:
     return _commerce_call(orders.cancel_order, user, order_id)
+
+
+# --- Step 9: Genie agent (one chat turn; state is client-held, cart is server-side) ---
+
+class ChatRequest(BaseModel):
+    text: str = Field(min_length=1)
+    state: dict = {}
+
+
+@app.post("/api/agent/chat")
+def agent_chat(payload: ChatRequest, user: CurrentUser) -> dict:
+    try:
+        return agent.run_turn(user, payload.state, payload.text, llm_extract_slots)
+    except LLMUnavailable as exc:
+        raise api_error(503, "LLM_UNAVAILABLE", str(exc)) from exc
 
 
 # MCP endpoint lives at /mcp (mounted last so REST routes win on conflicts).
