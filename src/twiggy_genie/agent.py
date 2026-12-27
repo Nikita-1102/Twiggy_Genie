@@ -171,6 +171,18 @@ def _cart_signature(cart: dict) -> list:
     ]
 
 
+def _budget_reason(total: int, user: dict) -> tuple[str, str]:
+    """Explain whether the re-ask came from the profile budget, the ₹2,000 limit, or both."""
+    over_profile = user.get("budget") is not None and total > user["budget"]
+    over_hard = total > orders.BUDGET_RECONFIRM_LIMIT
+    if over_profile and over_hard:
+        return ("above your budget limit and the ₹2,000 order limit",
+                "tumhari budget limit aur ₹2,000 order limit dono ke upar hai")
+    if over_profile:
+        return "above your budget limit", "tumhari budget limit ke upar hai"
+    return "above the ₹2,000 order limit", "₹2,000 order limit ke upar hai"
+
+
 def _preview_and_ask(eff: dict, state: dict, trace: list, prefix: str, cart: dict, lang: str = "en") -> str:
     try:
         preview = orders.preview_order(eff, acknowledge_budget=False)
@@ -185,10 +197,11 @@ def _preview_and_ask(eff: dict, state: dict, trace: list, prefix: str, cart: dic
     state["preview_signature"] = _cart_signature(cart)
     if preview.get("requires_reconfirmation"):
         state["awaiting"] = "budget_ack"
+        en_reason, hi_reason = _budget_reason(preview["total"], eff)
         return prefix + _msg(lang,
-                              en=(f"Total is ₹{preview['total']} — that is above your budget limit. "
+                              en=(f"Total is ₹{preview['total']} — that is {en_reason}. "
                                   "Please confirm once more ('yes'), and only then will the order be placed."),
-                              hinglish=(f"Total ₹{preview['total']} hai — ye budget limit ke upar hai. "
+                              hinglish=(f"Total ₹{preview['total']} hai — ye {hi_reason}. "
                                         "Ek baar phir confirm kar do ('yes' bolo), tabhi order place hoga."))
     state["awaiting"] = "confirm"
     return prefix + _msg(lang,
@@ -226,10 +239,11 @@ def _place_flow(eff: dict, state: dict, trace: list, acknowledge: bool, lang: st
         _trace(trace, "preview_order", "ok", "requires_reconfirmation")
         _store_effective(state, eff)
         state["awaiting"] = "budget_ack"
+        en_reason, hi_reason = _budget_reason(preview["total"], eff)
         return _msg(lang,
-                    en=(f"Total ₹{preview['total']} is above your budget limit — say 'yes' once more, "
+                    en=(f"Total ₹{preview['total']} is {en_reason} — say 'yes' once more, "
                         "and I will acknowledge the budget and place the order."),
-                    hinglish=(f"Total ₹{preview['total']} budget limit ke upar hai — ek baar phir 'yes' bolo, "
+                    hinglish=(f"Total ₹{preview['total']} {hi_reason} — ek baar phir 'yes' bolo, "
                               "tabhi main budget acknowledge karke order place karunga.")), None
     _trace(trace, "preview_order", "ok", f"total={preview['total']}")
     try:
@@ -584,7 +598,9 @@ def run_turn(user: dict, state: dict | None, text: str, extract_fn) -> dict:
             if slots.intent == "track":
                 tracked = orders.track_order(user, int(oid))
                 _trace(trace, "track_order", "ok", f"order_id={oid} status={tracked['status']}")
-                return finish(f"Order #{tracked['id']}: status {tracked['status']}, total ₹{tracked['total']}, ETA ~{tracked['eta_minutes']} min.")
+                return finish(_msg(lang,
+                    en=f"Order #{tracked['id']}: status {tracked['status']}, total ₹{tracked['total']}, ETA ~{tracked['eta_minutes']} min.",
+                    hinglish=f"Order #{tracked['id']} ka status {tracked['status']} hai, total ₹{tracked['total']}, ETA ~{tracked['eta_minutes']} min."))
             cancelled = orders.cancel_order(user, int(oid))
             _trace(trace, "cancel_order", "ok", f"order_id={oid}")
             return finish(_msg(lang, en=f"Order #{cancelled['id']} cancelled.",

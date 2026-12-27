@@ -690,3 +690,31 @@ def test_hinglish_refusal_and_english_clarify_wording():
     fresh = make_user()
     vague = agent.run_turn(fresh, {}, "something nice", FakeExtractor([Slots(intent="unclear")]))
     assert "Tell me a bit more" in vague["reply"] and "batao" not in vague["reply"]
+
+
+def test_track_reply_follows_user_language():
+    user = make_user()
+    oid = place_one(user)
+    fake = FakeExtractor([Slots(intent="track", order_id=oid)])
+    en = agent.run_turn(user, {}, f"track order {oid}", fake)
+    assert "status PLACED" in en["reply"] and "ka status" not in en["reply"]
+
+    oid2 = place_one(user)
+    hi = agent.run_turn(user, {}, f"order {oid2} ka status batao",
+                        FakeExtractor([Slots(intent="track", order_id=oid2)]))
+    assert f"Order #{oid2} ka status PLACED hai" in hi["reply"]
+    assert "status PLACED," not in hi["reply"]
+
+
+def test_budget_ack_wording_distinguishes_hard_limit_from_profile_budget():
+    hard_only = make_user(budget=None)
+    t1 = agent.run_turn(hard_only, {}, "order 8 dosas",
+                        FakeExtractor([dosa_slots(quantity=8, max_total=None)]))
+    assert t1["state"]["awaiting"] == "budget_ack"
+    assert "₹2,000 order limit" in t1["reply"] and "your budget limit" not in t1["reply"]
+
+    both = make_user(budget=500)
+    t2 = agent.run_turn(both, {}, "order 8 dosas",
+                        FakeExtractor([dosa_slots(quantity=8, max_total=None)]))
+    assert t2["state"]["awaiting"] == "budget_ack"
+    assert "your budget limit and the ₹2,000 order limit" in t2["reply"]
