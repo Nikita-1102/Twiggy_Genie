@@ -14,8 +14,7 @@
 [11. Order Lifecycle Simulator](#11-order-lifecycle-simulator) ·
 [12. Security](#12-security) · [13. Testing and Evaluation](#13-testing-and-evaluation) ·
 [14. Deployment](#14-deployment) · [15. Technology Trade-offs](#15-technology-trade-offs) ·
-[16. Project Structure](#16-project-structure) · [17. Build Order and Status](#17-build-order-and-status) ·
-[18. Frontend](#18-frontend)
+[16. Frontend](#16-frontend)
 
 ---
 
@@ -198,7 +197,7 @@ search filters, allergen/diet checks, pricing, confirmation, and order state.
 <text x="60" y="1278" font-family="Helvetica, Arial, sans-serif" font-size="19" fill="#2f3b47" text-anchor="start">Testing → pytest, MCP Inspector, Evals (40 intents)</text>
 <text x="60" y="1312" font-family="Helvetica, Arial, sans-serif" font-size="19" fill="#2f3b47" text-anchor="start">Guardrails in Code — not just prompt</text>
 <text x="60" y="1346" font-family="Helvetica, Arial, sans-serif" font-size="19" fill="#2f3b47" text-anchor="start">StrategyPattern (ranking/decide), SingletonPattern (get_settings), FactoryPattern (fresh eval user)</text>
-<text x="60" y="1390" font-family="Helvetica, Arial, sans-serif" font-size="16" fill="#7a8794" text-anchor="start">Twiggy Genie — built step by step (Lecture 01–12 style)</text>
+<text x="60" y="1390" font-family="Helvetica, Arial, sans-serif" font-size="16" fill="#7a8794" text-anchor="start">Twiggy Genie</text>
 </svg>
 
 *Figure 1 — Complete flow. Arrows are labelled with the method/tool that crosses them.
@@ -597,8 +596,8 @@ loop:
      cap* used as a search filter; the profile `budget` is the *default ask-again
      threshold* when the text gives no cap; and **₹2,000 is always an ask-again
      threshold** regardless of both (brief M5) — enforced by `preview_order`'s
-     `acknowledge_budget` flow in §7, modelled in the step-3 table below.
-   - **Model choice (locked at Step 9 after live verification):** Gemini
+     `acknowledge_budget` flow in §7.
+   - **Model selection (verified live before adoption):** Gemini
      (`GEMINI_MODEL=gemini-3.5-flash-lite`) is the primary extractor and Groq
      (`GROQ_MODEL=openai/gpt-oss-120b`, strict JSON schema) the fallback; the
      earlier `gemini-helium` candidate was dropped after live 503/timeouts.
@@ -621,6 +620,25 @@ loop:
 
 Multi-turn edits ("make it two", "swap paneer for something less spicy") resolve
 against the server-side cart/session state, and every swap re-runs the guardrail checks.
+
+**Reply language.** Replies match the language of the user's current turn:
+distinctive roman-Hindi tokens or Devanagari script produce Hinglish replies,
+plain English produces English, and a bare "yes"/dish name ("yes", "no")
+continues the previous turn's language (stored in session state). Reply
+templates are drafted in code in both languages; numbers, amounts, and order
+IDs are identical across languages — only the surrounding wording changes.
+
+**Preference memory (bonus feature).** Phrases such as "order my usual",
+"my regular", "repeat my order", or "mera usual order kar do" are matched
+deterministically — no LLM call is involved. The agent repeats the item
+combination of the user's most recent non-cancelled order
+(`orders.last_order_items`) through the normal add → preview → confirm flow,
+**after re-validating every item** against the current profile, city, and
+restaurant open state. A usual that has become stale (profile now forbids an
+ingredient, restaurant closed or in another city) is refused with a safe
+alternative, never repeated blindly. A user with no order history receives a
+clarifying question; no order is ever invented for them. Cancelled orders do
+not count as history.
 
 ## 9. Guardrails
 
@@ -685,7 +703,7 @@ from §10, independent of simulator speed.
 - Passwords stored only as **argon2** hashes; session/eval tokens stored only as hashes.
 - Bearer token resolves the user server-side; tools accept no identity arguments.
 - Web sessions use an **httpOnly cookie** (never `localStorage`); the same token
-  doubles as the MCP/Postman bearer token (§18).
+  doubles as the MCP/Postman bearer token (§16).
 - All SQL uses `%s` placeholders (no string-built queries → no injection).
 - Secrets live only in environment variables (`.env.local`, git-ignored; committed
   `.env.example` contains placeholders only). Logs never print passwords, tokens, or
@@ -706,6 +724,17 @@ Negative cases are first-class: closed restaurant (e.g. `R013`), allergen trap d
 (all prawn-curry dishes carry shellfish), injected descriptions (`R041`, `R023`, …),
 duplicate dish names addressed by ID, and confirmation replay.
 
+**Latest live eval run (40 intents, one turn each):** 36/40 passed (90%;
+requirement ≥25) with **zero constraint violations** — no diet, allergen,
+budget-cap, or unconfirmed-order breaches in any intent. Average 3.0 tool
+calls per intent; latency 2.7s average / 8.3s maximum. The four failures are
+safe failures analysed in the README: three intents request a dish that does
+not exist in the intent's city in the seeded dataset (verified by count), so
+the agent correctly offers a safe alternative instead of substituting
+silently; one is an extractor query-word mismatch routed to the same safe
+alternative path. Cost and token counts are reported as unavailable because
+the extraction wrapper returns no usage data.
+
 ## 14. Deployment
 
 ### Local development (Apple Silicon, arm64)
@@ -722,7 +751,8 @@ duplicate dish names addressed by ID, and confirmation replay.
 
 One FastAPI process serves REST, MCP, and the UI against a **managed PostgreSQL 18**
 instance (e.g. Neon/Supabase/RDS — PostgreSQL 18 availability on the chosen
-platform is verified at Step 12, not assumed here). No other infrastructure is required.
+platform must be verified before provisioning, not assumed). No other
+infrastructure is required.
 
 1. Provision the managed PostgreSQL 18 instance; note its connection string.
 2. Set environment variables on the platform (never in the repository):
@@ -732,26 +762,25 @@ platform is verified at Step 12, not assumed here). No other infrastructure is r
    plain VM running `uv run uvicorn twiggy_genie.app:app` behind HTTPS).
 4. Run schema + seed **once** (`schema.sql` + `scripts/seed_db.py`); the seed is
    idempotent (upserts by dataset ID) and prints the verified counts
-   (120 restaurants / 3,000 dishes). Until versioned migrations are introduced
-   (Step 12), `schema.sql` is the single schema source of truth, applied
-   idempotently, and changes stay additive-only so rollback by redeploying the
-   previous commit remains safe.
+   (120 restaurants / 3,000 dishes). Until versioned migrations are introduced,
+   `schema.sql` is the single schema source of truth, applied idempotently,
+   and changes stay additive-only so rollback by redeploying the previous
+   commit remains safe.
 5. Smoke-test the public deployment: `/health`, one REST round-trip via Postman,
    and one full MCP order (`search → menu → add → preview → place`) via MCP Inspector
    over the public HTTPS `/mcp` endpoint with a fresh eval token.
 6. The UI is served from the same origin, so no CORS configuration is needed;
    all traffic is HTTPS and the MCP endpoint requires the per-user bearer token.
 
-The repository is **public** on GitHub (per the brief, created after it unlocked);
-the README (Step 12) documents exactly how to obtain a test token via
+The README documents exactly how to obtain a test token via
 `POST /api/eval/token` (§6) — that endpoint is the contract evaluators use.
 
 Configuration changes take effect on process restart (Lecture 04 lesson: a changed
 `.env` with a stale process/token cache causes confusing 401s — restart, don't debug
 the wrong layer). Rollback is redeploying the previous commit; the database schema
-only ever changes additively within a step.
+only ever changes additively across releases.
 
-## 15. Technology Trade-offs
+## 15. Key Decisions and Trade-offs
 
 Decisions follow the course's "fundamentals first" rule; each was chosen against an
 explicit alternative:
@@ -765,72 +794,18 @@ explicit alternative:
 | Manual/explicit pipeline before framework chains | LangChain-first | Each step must be debuggable in isolation before it is composed (Lecture 04) |
 | Code evaluators before LLM-judge | Judge-only evals | Amounts/status/paths are checkable exactly and for free; judgement is for language quality (Lecture 10) |
 | SQLite avoided; PostgreSQL 18 from day one | SQLite now, migrate later | The data model maps directly onto Postgres arrays, GIN indexes, and JSON snapshots with no redesign later; one database from the start removes a migration risk |
-| Static HTML/CSS/JS served by FastAPI (Step 10) | React/Next.js now | No build step or second deploy; the graded REST/MCP surface stays the only moving part. Stable APIs + render-function structure keep a React rewrite possible later with zero backend change (§18) |
+| Static HTML/CSS/JS served by FastAPI | React/Next.js now | No build step or second deploy; the REST/MCP surface stays the only moving part. Stable APIs + render-function structure keep a React rewrite possible later with zero backend change (§16) |
 
-## 16. Project Structure
-
-```text
-Twiggy_Genie/
-├── ARCHITECTURE.md                 ← this file
-├── README.md
-├── docker-compose.yml              PostgreSQL 18 (local)
-├── .env.example / .env.local       placeholders / local values (local file ignored)
-├── pyproject.toml / uv.lock
-├── dataset/                        provided seed data (120 restaurants, 3,000 dishes, 40 intents)
-│   └── (diagrams are embedded in this document — §2 and §4)
-├── schema.sql                      tables, enums, indexes          (Step 3)
-├── src/twiggy_genie/
-│   ├── config.py                   settings (singleton, fail-fast)  ✔ done
-│   ├── database.py                 connections + timeouts           ✔ done
-│   ├── security.py                 password/token hashing           (Step 4)
-│   ├── commerce.py                 search/menu/cart/orders — one logic core (Step 5)
-│   ├── simulator.py                order lifecycle                  (Step 7)
-│   ├── agent.py                    slot extraction + workflow       (Step 9)
-│   ├── mcp_server.py               /mcp tools                       (Step 8)
-│   └── app.py                      FastAPI: REST + MCP mount + UI   (Step 6)
-├── scripts/
-│   ├── smoke_db.py                 DB smoke test                    ✔ done
-│   ├── seed_db.py                  dataset → Postgres               (Step 3)
-│   └── eval_intents.py             40-intent evaluation             (Step 11)
-├── tests/                          pytest (per-step test cases)
-└── static/                         Genie web UI — static HTML/CSS/JS, no build (Step 10)
-    ├── index.html                  semantic page + screens (§18)
-    ├── style.css                   hand-written styles, CSS variables
-    └── app.js                      fetch + EventSource (SSE), render functions
-```
-
-## 17. Build Order and Status
-
-Built **step by step**: each step is written, run, verified (yes/no), corrected if
-needed, checked against the course patterns, and committed only after review — one
-small commit per step, no push until the end.
-
-| Step | Deliverable | Status |
-|---|---|---|
-| 1 | Foundation: `.gitignore`, env files, PostgreSQL 18 Compose | ✔ committed (`4110d1f`) |
-| 2 | Dependencies, `config.py`, `database.py`, smoke test | ✔ committed (`496d8f5`) |
-| 3 | Schema + seed (counts 120/3000 verified) | ✔ committed (`f5db10a`) |
-| 4 | Auth, profile, `/api/eval/token` contract | ✔ committed (`8f3550f`) |
-| 5 | Commerce service (ETA, filters, ranking, cart) + unit tests | ✔ committed (`65e8680`) |
-| 6 | FastAPI REST API + Postman collection | ✔ committed (`b99c79f`) |
-| 7 | Preview/confirmation, place/track/cancel, simulator | ✔ committed (`5029d4c`) |
-| 8 | MCP server (`/mcp`, 8 tools) verified in MCP Inspector | ✔ committed (`7101605`) |
-| 9 | Genie agent workflow (clarify/refuse/confirm, multi-turn) | ✔ committed (`0313793` + hardening) |
-| 10 | Web UI (static HTML/CSS/JS served by FastAPI): streaming chat, tool trace, live cart + tracking; httpOnly-cookie session | ✔ committed (`fa2d288`, `03ee912`) |
-| 11 | Eval script (40 intents) + trap cases, results in README | ✔ committed (`3a2ce71`): 36/40 pass, 0 constraint violations |
-| 12 | README/ARCHITECTURE finalisation, deployment, full regression | ✔ committed (this step) |
-| 13 (optional, bonus) | G2 preference memory ("your usual"), voice ordering, Hinglish prompts, group-order shared cart, time/weather suggestions — each behind the same guardrails | Planned (bonus) |
-
-## 18. Frontend
+## 16. Frontend
 
 The Genie web UI is a **thin client**: it renders chat, tool activity, cart, and order
 status, but owns no business logic — every total, filter, and guardrail is recomputed
 server-side, so the UI can never disagree with the MCP surface.
 
-**Technology decision (locked).** Step 10 ships **static HTML/CSS/JS — no framework,
+**Technology decision.** The frontend is **static HTML/CSS/JS — no framework,
 no build step, no Node**. Exactly three files under `static/` (`index.html`,
 `style.css`, `app.js`) are served by FastAPI itself (`GET /` + a `/static` mount):
-same origin (no CORS), one deploy, zero extra failure points for the graded REST/MCP
+same origin (no CORS), one deploy, zero extra failure points for the REST/MCP
 surface. The JavaScript is structured in small render functions (e.g. `renderCart`,
 `renderTrace`) behind stable API contracts, so a later React/Vite rewrite is a pure
 presentation upgrade with no backend change. This mirrors §15: backend correctness
@@ -861,18 +836,16 @@ shows server truth even if the chat stream and the cart drift apart.
 `aria-live` regions for chat and tracking updates, full keyboard navigation, and a
 mobile layout where the cart panel stacks below the chat instead of beside it.
 
-**Verification (Step 10).** With Docker + `uvicorn` running, the full browser flow is
-exercised — order → visible trace → cart panel matching `GET /api/cart` → confirm →
-tracking stages advancing live — checked via DOM/state and the console, not screenshots.
+**Verification.** The full browser flow — order → visible trace → cart panel
+matching `GET /api/cart` → confirm → tracking stages advancing live — is
+exercised end-to-end and checked via DOM/state and the browser console.
 
-**Bonus hooks (same entry points, no new authority):** voice ordering adds a
-speech-to-text button (`SpeechRecognition` where the browser supports it, e.g.
-Chrome; text input remains the fallback) that fills the same chat input; Hinglish
-works because slot extraction (§8) is language-agnostic while guardrails stay in
-structured fields — its accuracy is verified in the Step-13 evals, not assumed;
-group orders are **not** implied by the current model (one active cart per user, §5):
-a shared-cart variant needs guest-item rows under the owner's token and is designed
-explicitly in Step 13 before any code; time/weather suggestions only *rank* dishes
-inside the hard filters — they can never widen them.
+**Implemented bonus features** (same entry points, no new authority):
+preference memory ("order my usual") and English/Hinglish reply matching are
+implemented as described in §8, both behind the unchanged guardrails. Not
+implemented, by design decision: voice input, group/shared carts (the current
+model is one active cart per user, §5), and time/weather suggestions — any of
+these would enter through the same chat input and could only rank or propose
+dishes inside the hard filters, never widen them.
 
 *Diagrams in this document are embedded in §2 (flow) and §4 (UML class diagram).*
