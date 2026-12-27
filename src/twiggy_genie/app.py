@@ -4,10 +4,15 @@ Run locally:  uv run uvicorn twiggy_genie.app:app --reload
 Errors use a stable shape: {"detail": {"code": ..., "message": ...}}.
 """
 
+import asyncio
+import json
 import secrets
+from pathlib import Path
 from typing import Annotated, Literal
 
 from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response
+from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, EmailStr, Field
 
 from twiggy_genie import agent, auth, commerce, orders
@@ -180,6 +185,7 @@ _ERROR_STATUS = {
     "CART_EMPTY": 409,
     "CART_ITEM_INELIGIBLE": 409,
     "CART_CHANGED_SINCE_PREVIEW": 409,
+    "CITY_MISMATCH": 409,
     "CONFIRMATION_INVALID": 409,
     "CONFIRMATION_EXPIRED": 409,
     "CONFIRMATION_USED": 409,
@@ -313,6 +319,79 @@ def agent_chat(payload: ChatRequest, user: CurrentUser) -> dict:
         return agent.run_turn(user, payload.state, payload.text, llm_extract_slots)
     except LLMUnavailable as exc:
         raise api_error(503, "LLM_UNAVAILABLE", str(exc)) from exc
+
+
+# --- Step 10: SSE streams for the web UI (ARCHITECTURE.md section 18) ----------
+# The JSON chat endpoint above stays the tested contract; these additive
+# streams replay the same turn/trace as events so the browser can render the
+# trace live and track an order as the simulator advances. Auth rides the
+# httpOnly cookie (EventSource cannot set headers) or a bearer token.
+
+STATIC_DIR = Path(__file__).resolve().parents[2] / "static"
+_STREAM_DELAY_SECONDS = 0.08
+
+
+def _sse(event: str, data) -> str:
+    return f"event: {event}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
+
+
+@app.get("/", include_in_schema=False)
+def index() -> FileResponse:
+    return FileResponse(STATIC_DIR / "index.html")
+
+
+@app.post("/api/agent/chat/stream")
+async def agent_chat_stream(payload: ChatRequest, request: Request, user: CurrentUser):
+    async def gen():
+        try:
+            result = await asyncio.to_thread(
+                agent.run_turn, user, payload.state, payload.text, llm_extract_slots)
+        except LLMUnavailable as exc:
+            yield _sse("error", {"code": "LLM_UNAVAILABLE", "message": str(exc)})
+            return
+        for entry in result["trace"]:
+            if await request.is_disconnected():
+                return
+            yield _sse("tool_result", entry)
+            await asyncio.sleep(_STREAM_DELAY_SECONDS)
+        words = result["reply"].split(" ")
+        for i in range(0, len(words), 3):
+            if await request.is_disconnected():
+                return
+            yield _sse("token", {"text": " ".join(words[i:i + 3])})
+            await asyncio.sleep(_STREAM_DELAY_SECONDS)
+        yield _sse("cart_updated", {"cart": result["cart"]})
+        if result.get("order"):
+            yield _sse("order_status", result["order"])
+        yield _sse("done", {"state": result["state"], "order": result["order"],
+                            "reply": result["reply"]})
+
+    return StreamingResponse(gen(), media_type="text/event-stream")
+
+
+@app.get("/api/orders/{order_id}/stream", include_in_schema=False)
+async def order_stream(order_id: int, request: Request, user: CurrentUser):
+    async def gen():
+        last_status = None
+        for _ in range(120):  # ~4 min cap; the simulator delivers at ~90 s
+            if await request.is_disconnected():
+                return
+            try:
+                tracked = await asyncio.to_thread(orders.track_order, user, order_id)
+            except CommerceError as exc:
+                yield _sse("error", {"code": exc.code, "message": exc.message})
+                return
+            if tracked["status"] != last_status:
+                last_status = tracked["status"]
+                yield _sse("order_status", tracked)
+                if last_status in ("DELIVERED", "CANCELLED"):
+                    return
+            await asyncio.sleep(2)
+
+    return StreamingResponse(gen(), media_type="text/event-stream")
+
+
+app.mount("/static", StaticFiles(directory=STATIC_DIR, check_dir=False), name="static")
 
 
 # MCP endpoint lives at /mcp (mounted last so REST routes win on conflicts).
