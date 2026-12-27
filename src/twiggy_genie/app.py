@@ -12,9 +12,11 @@ from pydantic import BaseModel, EmailStr, Field
 
 from twiggy_genie import auth, commerce, orders
 from twiggy_genie.commerce import CommerceError
+from twiggy_genie.mcp_server import lifespan as mcp_lifespan
+from twiggy_genie.mcp_server import mcp_app
 from twiggy_genie.security import hash_password, verify_password
 
-app = FastAPI(title="Twiggy Genie")
+app = FastAPI(title="Twiggy Genie", lifespan=mcp_lifespan)
 
 Diet = Literal["veg", "jain", "eggetarian", "nonveg"]
 WEB_COOKIE = "twiggy_token"
@@ -294,3 +296,7 @@ def track(order_id: int, user: CurrentUser) -> dict:
 @app.post("/api/orders/{order_id}/cancel")
 def cancel(order_id: int, user: CurrentUser) -> dict:
     return _commerce_call(orders.cancel_order, user, order_id)
+
+
+# MCP endpoint lives at /mcp (mounted last so REST routes win on conflicts).
+app.mount("/mcp", mcp_app)
