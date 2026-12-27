@@ -352,6 +352,10 @@ def test_remove_item_flow_and_remove_from_empty_cart():
                              FakeExtractor([Slots(intent="remove_item", dish_id="D0001")]))
     assert removed["cart"]["items"] == [] and removed["order"] is None
 
+    empty = agent.run_turn(user, {}, "remove dosa",
+                           FakeExtractor([Slots(intent="remove_item", dish_query="dosa")]))
+    assert empty["cart"]["items"] == [] and "khaali" in empty["reply"]
+
 
 def test_clarify_continuation_merges_pending_slots():
     user = make_user(budget=5000)

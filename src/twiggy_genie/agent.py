@@ -346,6 +346,9 @@ def run_turn(user: dict, state: dict | None, text: str, extract_fn) -> dict:
 
     if slots.intent in ("edit_quantity", "remove_item"):
         cart = _safe_cart(user)
+        if not cart["items"]:
+            state["awaiting"] = None
+            return finish("Cart khaali hai — pehle kuch add karo, phir change kar sakte ho.")
         target = _resolve_cart_item(cart, slots)
         if target is None:
             return finish(_clarify(state, slots, trace, "Cart me kaunsi item change karun? Item ka naam batao.")[0])
