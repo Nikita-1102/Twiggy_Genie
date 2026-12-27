@@ -474,3 +474,93 @@ def test_city_changed_before_place_is_blocked():
     t2 = agent.run_turn(moved, t1["state"], "yes", fake)
     assert t2["order"] is None and orders.list_orders(user) == []
     assert "CITY_MISMATCH" in t2["reply"]
+
+
+# --- batch A: boundaries, state edges, positive filter paths ----------------------
+
+def test_exact_profile_budget_places_without_budget_ack():
+    user = make_user(budget=343)  # total == budget exactly: '>' predicate, no re-ask
+    fake = FakeExtractor([dosa_slots()])
+    t1 = agent.run_turn(user, {}, "order a dosa", fake)
+    assert t1["state"]["awaiting"] == "confirm"
+    t2 = agent.run_turn(user, t1["state"], "yes", fake)
+    assert t2["order"]["total"] == 343
+
+
+def test_exact_2000_places_without_budget_ack():
+    user = make_user(budget=None)
+    commerce.add_to_cart(user, "D1354", 20)  # Fruit Custard Rs100 x20 == Rs2000 exactly
+    fake = FakeExtractor([Slots(intent="confirm")])
+    t1 = agent.run_turn(user, {}, "confirm", fake)
+    assert t1["state"]["awaiting"] == "confirm"  # not budget_ack
+    t2 = agent.run_turn(user, t1["state"], "yes", fake)
+    assert t2["order"]["total"] == 2000
+
+
+def test_quantity_clamped_to_20_and_missing_edit_quantity_clarifies():
+    user = make_user(budget=None)
+    fake = FakeExtractor([dosa_slots(quantity=999, max_total=None)])
+    t1 = agent.run_turn(user, {}, "order many dosas", fake)
+    assert t1["cart"]["items"][0]["quantity"] == 20
+
+    user2 = make_user(budget=5000)
+    fake2 = FakeExtractor([dosa_slots(), Slots(intent="edit_quantity", dish_id="D0001")])
+    agent.run_turn(user2, {}, "order a dosa", fake2)
+    t = agent.run_turn(user2, {}, "change quantity", fake2)
+    assert t["state"]["awaiting"] == "clarify" and "quantity" in t["reply"]
+    assert t["cart"]["items"][0]["quantity"] == 1  # unchanged
+
+
+def test_alternative_approval_deny_places_nothing():
+    _, dish_name, allergen = allergen_dish()
+    user = make_user(allergens=[allergen])
+    fake = FakeExtractor([Slots(intent="order", dish_query=dish_name, quantity=1)])
+    t1 = agent.run_turn(user, {}, f"order {dish_name}", fake)
+    assert t1["state"]["awaiting"] == "alternative_approval"
+    t2 = agent.run_turn(user, t1["state"], "no", fake)
+    assert t2["state"]["awaiting"] is None and t2["cart"]["items"] == []
+    assert orders.list_orders(user) == []
+
+
+def test_track_cancel_last_order_fallback_and_other_users_order():
+    user = make_user()
+    fake = FakeExtractor([dosa_slots()])
+    t1 = agent.run_turn(user, {}, "order a dosa", fake)
+    t2 = agent.run_turn(user, t1["state"], "yes", fake)
+    oid = t2["order"]["id"]
+    # no explicit order_id: falls back to state last_order_id from the placing turn
+    tracked = agent.run_turn(user, t2["state"], "track it", FakeExtractor([Slots(intent="track")]))
+    assert f"#{oid}" in tracked["reply"]
+
+    other = make_user()
+    seen = agent.run_turn(other, {}, "track", FakeExtractor([Slots(intent="track", order_id=oid)]))
+    assert "ORDER_NOT_FOUND" in seen["reply"]  # ownership: someone else's order is invisible
+    sneaky = agent.run_turn(other, {}, "cancel", FakeExtractor([Slots(intent="cancel_order", order_id=oid)]))
+    assert "ORDER_NOT_FOUND" in sneaky["reply"]
+    assert orders.track_order(user, oid)["status"] == "PLACED"  # untouched
+
+
+def test_positive_mild_spice_and_cuisine_only_paths():
+    user = make_user(budget=5000)
+    fake = FakeExtractor([Slots(intent="order", dish_query="Rava Upma", spice="mild",
+                                max_eta_minutes=120, quantity=1, max_total=None)])
+    t = agent.run_turn(user, {}, "mild upma in 2 hours", fake)
+    assert len(t["cart"]["items"]) == 1 and t["state"]["awaiting"] == "confirm"
+    with get_connection() as conn:
+        level = conn.execute("SELECT spice_level FROM dishes WHERE id = %s",
+                             (t["cart"]["items"][0]["dish_id"],)).fetchone()[0]
+    lo, hi = commerce.spice_filter_for("mild")
+    assert lo <= level <= hi
+
+    user2 = make_user(budget=5000)
+    fake2 = FakeExtractor([Slots(intent="order", cuisine="Desserts", quantity=1)])
+    t2 = agent.run_turn(user2, {}, "some dessert please", fake2)
+    assert len(t2["cart"]["items"]) == 1 and t2["state"]["awaiting"] == "confirm"
+
+
+def test_jain_profile_refuses_non_jain_dish_e2e():
+    user = make_user(diet="jain", budget=5000)
+    fake = FakeExtractor([Slots(intent="order", dish_query="Mysore Masala Dosa", quantity=1)])
+    t = agent.run_turn(user, {}, "order mysore masala dosa", fake)
+    assert t["cart"]["items"] == []
+    assert "DIET_CONFLICT" in t["reply"] and t["state"]["awaiting"] == "alternative_approval"
