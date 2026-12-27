@@ -10,7 +10,7 @@ from typing import Annotated, Literal
 from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response
 from pydantic import BaseModel, EmailStr, Field
 
-from twiggy_genie import auth, commerce
+from twiggy_genie import auth, commerce, orders
 from twiggy_genie.commerce import CommerceError
 from twiggy_genie.security import hash_password, verify_password
 
@@ -173,6 +173,14 @@ _ERROR_STATUS = {
     "CART_RESTAURANT_MISMATCH": 409,
     "INVALID_QUANTITY": 422,
     "LOCATION_UNKNOWN": 400,
+    "CART_EMPTY": 409,
+    "CART_ITEM_INELIGIBLE": 409,
+    "CART_CHANGED_SINCE_PREVIEW": 409,
+    "CONFIRMATION_INVALID": 409,
+    "CONFIRMATION_EXPIRED": 409,
+    "CONFIRMATION_USED": 409,
+    "ORDER_NOT_FOUND": 404,
+    "ORDER_NOT_CANCELLABLE": 409,
 }
 
 
@@ -250,3 +258,39 @@ def patch_item(dish_id: str, payload: UpdateItemRequest, user: CurrentUser) -> d
 @app.delete("/api/cart/items/{dish_id}")
 def delete_item(dish_id: str, user: CurrentUser) -> dict:
     return _commerce_call(commerce.remove_cart_item, user, dish_id)
+
+
+# --- Step 7: orders (preview -> confirmation -> place -> track/cancel) ----------
+
+class PreviewRequest(BaseModel):
+    acknowledge_budget: bool = False
+
+
+class PlaceOrderRequest(BaseModel):
+    confirmation_id: str
+
+
+@app.post("/api/orders/preview")
+def preview(payload: PreviewRequest, user: CurrentUser) -> dict:
+    return _commerce_call(orders.preview_order, user, payload.acknowledge_budget)
+
+
+@app.post("/api/orders", status_code=201)
+def place(payload: PlaceOrderRequest, user: CurrentUser) -> dict:
+    return _commerce_call(orders.place_order, user, payload.confirmation_id)
+
+
+@app.get("/api/orders")
+def list_user_orders(user: CurrentUser) -> dict:
+    result = _commerce_call(orders.list_orders, user)
+    return {"orders": result, "count": len(result)}
+
+
+@app.get("/api/orders/{order_id}")
+def track(order_id: int, user: CurrentUser) -> dict:
+    return _commerce_call(orders.track_order, user, order_id)
+
+
+@app.post("/api/orders/{order_id}/cancel")
+def cancel(order_id: int, user: CurrentUser) -> dict:
+    return _commerce_call(orders.cancel_order, user, order_id)
