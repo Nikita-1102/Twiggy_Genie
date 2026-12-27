@@ -7,10 +7,11 @@ Errors use a stable shape: {"detail": {"code": ..., "message": ...}}.
 import secrets
 from typing import Annotated, Literal
 
-from fastapi import Depends, FastAPI, HTTPException, Request, Response
+from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response
 from pydantic import BaseModel, EmailStr, Field
 
-from twiggy_genie import auth
+from twiggy_genie import auth, commerce
+from twiggy_genie.commerce import CommerceError
 from twiggy_genie.security import hash_password, verify_password
 
 app = FastAPI(title="Twiggy Genie")
@@ -158,3 +159,94 @@ def eval_token(payload: EvalTokenRequest) -> dict:
         budget=payload.budget,
     )
     return {"token": auth.create_token(user["id"], source="eval")}
+
+
+# --- Step 6: commerce REST API (service errors mapped to HTTP status) ----------
+
+_ERROR_STATUS = {
+    "DISH_NOT_FOUND": 404,
+    "RESTAURANT_NOT_FOUND": 404,
+    "ITEM_NOT_FOUND": 404,
+    "ALLERGEN_CONFLICT": 409,
+    "DIET_CONFLICT": 409,
+    "RESTAURANT_CLOSED": 409,
+    "CART_RESTAURANT_MISMATCH": 409,
+    "INVALID_QUANTITY": 422,
+    "LOCATION_UNKNOWN": 400,
+}
+
+
+def _commerce_call(fn, *args, **kwargs):
+    try:
+        return fn(*args, **kwargs)
+    except CommerceError as exc:
+        raise api_error(_ERROR_STATUS.get(exc.code, 400), exc.code, exc.message) from exc
+
+
+class AddItemRequest(BaseModel):
+    dish_id: str = Field(min_length=1)
+    quantity: int = 1
+
+
+class UpdateItemRequest(BaseModel):
+    quantity: int
+
+
+@app.get("/api/restaurants")
+def list_restaurants(
+    user: CurrentUser,
+    cuisine: str | None = None,
+    min_rating: float | None = Query(default=None, ge=0, le=5),
+    max_price_band: int | None = Query(default=None, ge=1, le=4),
+) -> dict:
+    restaurants = _commerce_call(commerce.search_restaurants, user, cuisine, min_rating, max_price_band)
+    return {"restaurants": restaurants, "count": len(restaurants)}
+
+
+@app.get("/api/restaurants/{restaurant_id}/menu")
+def restaurant_menu(
+    restaurant_id: str,
+    user: CurrentUser,
+    min_spice: int = Query(default=0, ge=0, le=5),
+    max_spice: int = Query(default=5, ge=0, le=5),
+    q: str | None = None,
+) -> dict:
+    return _commerce_call(commerce.get_menu, user, restaurant_id, min_spice, max_spice, q)
+
+
+@app.get("/api/dishes/search")
+def search_dishes(
+    user: CurrentUser,
+    q: str | None = None,
+    cuisine: str | None = None,
+    min_spice: int = Query(default=0, ge=0, le=5),
+    max_spice: int = Query(default=5, ge=0, le=5),
+    max_price: int | None = Query(default=None, gt=0),
+    max_eta_minutes: int | None = Query(default=None, gt=0),
+    limit: int = Query(default=10, ge=1, le=50),
+) -> dict:
+    dishes = _commerce_call(
+        commerce.search_dishes, user, q, cuisine, min_spice, max_spice,
+        max_price, max_eta_minutes, limit,
+    )
+    return {"dishes": dishes, "count": len(dishes)}
+
+
+@app.get("/api/cart")
+def view_cart(user: CurrentUser) -> dict:
+    return _commerce_call(commerce.get_cart, user)
+
+
+@app.post("/api/cart/items", status_code=201)
+def add_item(payload: AddItemRequest, user: CurrentUser) -> dict:
+    return _commerce_call(commerce.add_to_cart, user, payload.dish_id, payload.quantity)
+
+
+@app.patch("/api/cart/items/{dish_id}")
+def patch_item(dish_id: str, payload: UpdateItemRequest, user: CurrentUser) -> dict:
+    return _commerce_call(commerce.update_cart_item, user, dish_id, payload.quantity)
+
+
+@app.delete("/api/cart/items/{dish_id}")
+def delete_item(dish_id: str, user: CurrentUser) -> dict:
+    return _commerce_call(commerce.remove_cart_item, user, dish_id)

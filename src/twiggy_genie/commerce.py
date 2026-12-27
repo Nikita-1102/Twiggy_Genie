@@ -133,7 +133,9 @@ def rank_score(dish: dict, restaurant: dict, user: dict, query: str | None) -> f
 
 # --- database-backed operations ------------------------------------------------
 
-def _fetch_restaurants(user: dict, cuisine: str | None, min_rating: float | None) -> list[dict]:
+def _fetch_restaurants(
+    user: dict, cuisine: str | None, min_rating: float | None, max_price_band: int | None
+) -> list[dict]:
     sql = "SELECT * FROM restaurants WHERE city = %s AND is_open = TRUE"
     params: list = [user["city"]]
     if cuisine:
@@ -142,6 +144,9 @@ def _fetch_restaurants(user: dict, cuisine: str | None, min_rating: float | None
     if min_rating is not None:
         sql += " AND rating >= %s"
         params.append(min_rating)
+    if max_price_band is not None:
+        sql += " AND price_band <= %s"
+        params.append(max_price_band)
     sql += " ORDER BY rating DESC, id"
     with get_connection() as conn:
         with conn.cursor(row_factory=dict_row) as cur:
@@ -150,11 +155,14 @@ def _fetch_restaurants(user: dict, cuisine: str | None, min_rating: float | None
 
 
 def search_restaurants(
-    user: dict, cuisine: str | None = None, min_rating: float | None = None
+    user: dict,
+    cuisine: str | None = None,
+    min_rating: float | None = None,
+    max_price_band: int | None = None,
 ) -> list[dict]:
     """Open restaurants in the user's city (closed ones can never be ordered from)."""
     results = []
-    for r in _fetch_restaurants(user, cuisine, min_rating):
+    for r in _fetch_restaurants(user, cuisine, min_rating, max_price_band):
         km = haversine_km(r["lat"], r["lng"], *user_location(user))
         results.append({**r, "distance_km": round(km, 2), "travel_minutes": travel_minutes(r, user)})
     return results
