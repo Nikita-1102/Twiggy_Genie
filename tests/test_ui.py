@@ -112,7 +112,7 @@ def test_root_serves_ui_and_static_assets():
 
     js = client.get("/static/app.js")
     assert js.status_code == 200
-    for fn in ("renderCart", "renderTrace", "EventSource", "AbortController"):
+    for fn in ("renderCart", "renderTrace", "EventSource", "AbortController", "resetSessionView"):
         assert fn in js.text
     assert "localStorage" not in js.text  # tokens stay in the httpOnly cookie only
 

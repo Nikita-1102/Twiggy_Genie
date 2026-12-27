@@ -221,6 +221,18 @@ async function sendChat(text) {
 
 // ---------- Auth + profile ----------
 
+function resetSessionView() {
+  // A new signup/login is a different session: drop the previous user's
+  // chat, trace and tracking from view (server-side data is untouched).
+  messagesEl.replaceChildren();
+  currentTrace = [];
+  renderTrace([]);
+  if (trackingSource) { trackingSource.close(); trackingSource = null; }
+  $("tracking-list").replaceChildren();
+  $("tracking-list").hidden = true;
+  $("tracking-empty").hidden = false;
+}
+
 function fillProfile(user) {
   $("profile-panel").hidden = false;
   $("profile-diet").value = user.diet;
@@ -257,6 +269,7 @@ async function onAuthSubmit(ev) {
     }
     $("auth-status").textContent = `Logged in as ${user.email} (${user.diet}, ${user.city || "no city"}).`;
     fillProfile(user);
+    resetSessionView();
     agentState = {};
     updateQuickActions();
     await refreshCart();
