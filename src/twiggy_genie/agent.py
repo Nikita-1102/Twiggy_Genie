@@ -35,18 +35,26 @@ _ALLERGEN_MAP = {
 }
 
 
-def normalize_allergen(word: str) -> str:
+def normalize_allergen(word) -> str:
     """Dataset vocabulary normalisation (section 8): known words map, others snake-cased."""
-    w = re.sub(r"\s+", " ", (word or "").strip().lower())
+    w = re.sub(r"\s+", " ", ("" if word is None else str(word)).strip().lower())
     if w in _ALLERGEN_MAP:
         return _ALLERGEN_MAP[w]
     return re.sub(r"[^a-z0-9]+", "_", w).strip("_")
 
 
+def _as_list(value) -> list:
+    """Coerce untrusted state/slot values to a list (state is client-held)."""
+    if isinstance(value, (list, tuple, set)):
+        return list(value)
+    return [value] if value else []
+
+
 def effective_user(user: dict, diet_text: str | None, allergens_text: list[str] | None) -> dict:
     """Profile merged with text slots: allergens union, diet only tightens."""
     allergens = sorted({
-        normalize_allergen(a) for a in [*(user.get("allergens") or []), *(allergens_text or [])] if (a or "").strip()
+        normalize_allergen(a) for a in [*_as_list(user.get("allergens")), *_as_list(allergens_text)]
+        if ("" if a is None else str(a)).strip()
     })
     diet_candidates = [user.get("diet") or "nonveg"]
     if diet_text in commerce.DIET_STRICTNESS:
@@ -60,8 +68,18 @@ def _store_effective(state: dict, eff: dict) -> None:
 
 
 def _effective_from_state(user: dict, state: dict) -> dict:
-    stored = state.get("effective") or {}
-    return effective_user(user, stored.get("diet"), stored.get("allergens") or [])
+    stored = state.get("effective") if isinstance(state.get("effective"), dict) else {}
+    return effective_user(user, stored.get("diet"), _as_list(stored.get("allergens")))
+
+
+def _slots_from_state(raw) -> Slots | None:
+    """Rebuild Slots from client-held state; tampered state -> None (never raise)."""
+    if not isinstance(raw, dict) or not raw:
+        return None
+    try:
+        return Slots(**raw)
+    except Exception:
+        return None
 
 
 def _trace(trace: list, tool: str, status: str, summary: str) -> None:
@@ -114,7 +132,13 @@ def _preview_and_ask(eff: dict, state: dict, trace: list, prefix: str, cart: dic
 
 def _place_flow(eff: dict, state: dict, trace: list, acknowledge: bool) -> tuple[str, dict | None]:
     stored_sig = state.get("preview_signature")
-    if stored_sig is not None and stored_sig != _cart_signature(_safe_cart(eff)):
+    if stored_sig is None:
+        # Awaiting confirmation but no shown preview on record (tampered/legacy
+        # state): fail closed — show a fresh preview and ask again, never place.
+        _trace(trace, "decide", "error", "preview_signature_missing")
+        reply = _preview_and_ask(eff, state, trace, "Pehle preview confirm karo. ", _safe_cart(eff))
+        return reply, None
+    if stored_sig != _cart_signature(_safe_cart(eff)):
         # Cart changed since the shown preview (e.g. edited via MCP/REST):
         # never place a different cart than the one the user confirmed.
         _trace(trace, "decide", "error", "cart_changed_since_preview")
@@ -243,10 +267,17 @@ def run_turn(user: dict, state: dict | None, text: str, extract_fn) -> dict:
         return finish("Theek hai, order place nahi kiya. Cart waise hi rakha hai — kuch aur chahiye to batao.")
 
     if awaiting == "alternative_approval" and word in _CONFIRM_WORDS:
-        pending = Slots(**(state.get("pending_slots") or {}))
+        pending = _slots_from_state(state.get("pending_slots"))
+        dish_id = state.get("proposed_dish_id")
+        if pending is None or not dish_id:
+            # Tampered/incomplete state: do not guess a dish to add.
+            _trace(trace, "decide", "error", "alternative_state_invalid")
+            state["awaiting"] = None
+            state.pop("pending_slots", None)
+            state.pop("proposed_dish_id", None)
+            return finish("Safe alternative ka record clear nahi hai — kya khana hai, dobara batao.")
         eff = _effective_from_state(user, state)
         qty = min(20, max(1, pending.quantity or 1))
-        dish_id = state.get("proposed_dish_id")
         try:
             cart = commerce.add_to_cart(eff, dish_id, qty)
             _trace(trace, "add_to_cart", "ok", f"dish_id={dish_id}")
@@ -277,8 +308,8 @@ def run_turn(user: dict, state: dict | None, text: str, extract_fn) -> dict:
     _trace(trace, "extract_slots", "ok", f"provider={result.provider} intent={slots.intent}")
 
     # Clarification continuation: fill still-missing slots from the pending ones.
-    if awaiting == "clarify" and state.get("pending_slots"):
-        prev = Slots(**state["pending_slots"])
+    prev = _slots_from_state(state.get("pending_slots")) if awaiting == "clarify" else None
+    if prev is not None:
         for f in ("dish_query", "cuisine", "restaurant_name", "spice", "diet", "max_total", "max_eta_minutes", "quantity"):
             if getattr(slots, f) is None and getattr(prev, f) is not None:
                 setattr(slots, f, getattr(prev, f))

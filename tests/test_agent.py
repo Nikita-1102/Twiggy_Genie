@@ -436,3 +436,25 @@ def test_track_unknown_and_tampered_order_id_are_graceful():
     tampered_state = {"awaiting": None, "last_order_id": "not-a-number"}
     bad = agent.run_turn(user, tampered_state, "track it", FakeExtractor([Slots(intent="track")]))
     assert "order id" in bad["reply"].lower() and bad["order"] is None
+
+
+def test_tampered_state_never_places_or_crashes():
+    user = make_user()
+    fake = FakeExtractor([dosa_slots()])
+    t1 = agent.run_turn(user, {}, "order a dosa", fake)
+    # 1) preview signature stripped: must re-preview and ask again, not place.
+    stripped = dict(t1["state"]); stripped.pop("preview_signature", None)
+    t2 = agent.run_turn(user, stripped, "yes", fake)
+    assert t2["order"] is None and orders.list_orders(user) == []
+    assert t2["state"]["awaiting"] == "confirm"
+    # 2) bogus alternative-approval state: must refuse to guess a dish.
+    bogus = {"awaiting": "alternative_approval", "pending_slots": {"intent": "bogus!!"},
+             "proposed_dish_id": None}
+    bad = agent.run_turn(user, bogus, "yes", fake)
+    assert bad["order"] is None and bad["state"]["awaiting"] is None
+    assert [i["dish_id"] for i in bad["cart"]["items"]] == ["D0001"]
+    # 3) bogus clarify state: extractor answer still works, no crash.
+    fresh = make_user()
+    bogus_clarify = {"awaiting": "clarify", "pending_slots": {"intent": 123, "quantity": "x"}}
+    ok = agent.run_turn(fresh, bogus_clarify, "order a dosa", FakeExtractor([dosa_slots()]))
+    assert ok["state"]["awaiting"] == "confirm"
