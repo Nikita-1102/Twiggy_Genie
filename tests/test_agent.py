@@ -308,3 +308,111 @@ def test_http_llm_unavailable_is_503_and_changes_nothing(monkeypatch):
     assert down.status_code == 503, down.text
     assert down.json()["detail"]["code"] == "LLM_UNAVAILABLE"
     assert client.get("/api/cart", headers=headers).json()["items"] == []
+
+
+# --- hidden cases (handled gracefully: no crash, no wrong side effect) -----------
+
+def test_confirm_variants_place_without_extraction():
+    for word in ("haan", "ok", "bilkul"):
+        user = make_user()
+        fake = FakeExtractor([dosa_slots()])
+        t1 = agent.run_turn(user, {}, "order a dosa", fake)
+        t2 = agent.run_turn(user, t1["state"], word, fake)
+        assert t2["order"]["status"] == "PLACED", word
+        assert fake.calls == 1, word  # deterministic shortcut, no extra extraction
+
+
+def place_one(user):
+    fake = FakeExtractor([dosa_slots()])
+    t1 = agent.run_turn(user, {}, "order a dosa", fake)
+    t2 = agent.run_turn(user, t1["state"], "yes", fake)
+    assert t2["order"]["status"] == "PLACED"
+    return t2["order"]["id"]
+
+
+def test_track_and_cancel_via_agent_and_repeat_cancel_is_graceful():
+    user = make_user()
+    oid = place_one(user)
+    tracked = agent.run_turn(user, {}, f"track {oid}", FakeExtractor([Slots(intent="track", order_id=oid)]))
+    assert f"#{oid}" in tracked["reply"] and "PLACED" in tracked["reply"]
+
+    cancelled = agent.run_turn(user, {}, f"cancel {oid}", FakeExtractor([Slots(intent="cancel_order", order_id=oid)]))
+    assert "cancel ho gaya" in cancelled["reply"]
+
+    again = agent.run_turn(user, {}, f"cancel {oid}", FakeExtractor([Slots(intent="cancel_order", order_id=oid)]))
+    assert "ORDER_NOT_CANCELLABLE" in again["reply"]  # graceful, no crash/500
+    assert orders.track_order(user, oid)["status"] == "CANCELLED"
+
+
+def test_remove_item_flow_and_remove_from_empty_cart():
+    user = make_user()
+    fake = FakeExtractor([dosa_slots()])
+    agent.run_turn(user, {}, "order a dosa", fake)
+    removed = agent.run_turn(user, {}, "remove dosa",
+                             FakeExtractor([Slots(intent="remove_item", dish_id="D0001")]))
+    assert removed["cart"]["items"] == [] and removed["order"] is None
+
+
+def test_clarify_continuation_merges_pending_slots():
+    user = make_user(budget=5000)
+    fake = FakeExtractor([
+        Slots(intent="unclear", quantity=2, max_total=600),
+        Slots(intent="order", dish_query="Mysore Masala Dosa", dish_id="D0001"),
+    ])
+    t1 = agent.run_turn(user, {}, "something nice", fake)
+    assert t1["state"]["awaiting"] == "clarify"
+    t2 = agent.run_turn(user, t1["state"], "Mysore Masala Dosa", fake)
+    assert t2["state"]["awaiting"] == "confirm"
+    assert t2["cart"]["items"][0]["quantity"] == 2  # quantity carried over from pending slots
+
+
+def test_cart_restaurant_mismatch_via_agent_changes_nothing():
+    user = make_user()
+    fake = FakeExtractor([dosa_slots()])
+    agent.run_turn(user, {}, "order a dosa", fake)  # cart now R001
+    other = next(r for r in commerce.search_dishes(user, query="Rasmalai")
+                 if r["restaurant_id"] != "R001")
+    t = agent.run_turn(user, {}, f"add {other['name']}",
+                       FakeExtractor([Slots(intent="order", dish_id=other["id"],
+                                            dish_query=other["name"], quantity=1)]))
+    assert "CART_RESTAURANT_MISMATCH" in t["reply"]
+    assert [i["dish_id"] for i in t["cart"]["items"]] == ["D0001"] and orders.list_orders(user) == []
+
+
+def test_closed_restaurant_at_place_time_via_agent():
+    user = make_user()
+    fake = FakeExtractor([dosa_slots()])
+    t1 = agent.run_turn(user, {}, "order a dosa", fake)
+    with get_connection() as conn:
+        conn.execute("UPDATE restaurants SET is_open = false WHERE id = 'R001'")
+        conn.commit()
+    try:
+        t2 = agent.run_turn(user, t1["state"], "yes", fake)
+        assert t2["order"] is None and orders.list_orders(user) == []
+        assert "RESTAURANT_CLOSED" in t2["reply"]
+    finally:
+        with get_connection() as conn:
+            conn.execute("UPDATE restaurants SET is_open = true WHERE id = 'R001'")
+            conn.commit()
+
+
+def test_profile_allergen_changed_at_place_time_via_agent():
+    dish_id, dish_name, allergen = allergen_dish()
+    user = make_user(allergens=[])
+    fake = FakeExtractor([Slots(intent="order", dish_id=dish_id, dish_query=dish_name,
+                                quantity=1, max_total=None)])
+    t1 = agent.run_turn(user, {}, f"order {dish_name}", fake)
+    assert len(t1["cart"]["items"]) == 1  # added while profile was clean
+    fresh = dict(user, allergens=[allergen])  # profile reloaded next turn, now forbids it
+    t2 = agent.run_turn(fresh, t1["state"], "yes", fake)
+    assert t2["order"] is None and orders.list_orders(fresh) == []
+    assert "CART_ITEM_INELIGIBLE" in t2["reply"]
+
+
+def test_impossible_eta_and_spice_via_agent_adds_nothing():
+    user = make_user()
+    fake = FakeExtractor([Slots(intent="order", dish_query="biryani", spice="mild",
+                                max_eta_minutes=10, quantity=1, max_total=None)])
+    t = agent.run_turn(user, {}, "mild biryani in 10 minutes", fake)
+    assert t["cart"]["items"] == [] and t["order"] is None
+    assert "safe dish nahi mili" in t["reply"]
