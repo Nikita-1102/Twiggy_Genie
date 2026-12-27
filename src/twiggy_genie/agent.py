@@ -300,7 +300,9 @@ def _resolve_cart_item(cart: dict, slots: Slots) -> dict | None:
         for item in items:
             if q in item["name"].lower() or item["name"].lower() in q:
                 return item
-    if len(items) == 1:
+    # A contextless quantity edit ("make it two") can refer to the only cart
+    # item; a named mismatch or any removal must never guess an item.
+    if len(items) == 1 and slots.intent == "edit_quantity" and not (slots.dish_id or slots.dish_query):
         return items[0]
     return None
 
@@ -528,9 +530,20 @@ def run_turn(user: dict, state: dict | None, text: str, extract_fn) -> dict:
                                     hinglish="Cart khaali hai — kya order karna hai? Dish ya cuisine ka naam batao."))[0])
         target = _resolve_cart_item(cart, slots)
         if target is None:
-            return finish(_clarify(state, slots, trace, _msg(lang,
-                                    en="Which item in your cart should I change? Tell me its name.",
-                                    hinglish="Cart me kaunsi item change karun? Item ka naam batao."))[0])
+            named = bool(slots.dish_id or slots.dish_query)
+            if slots.intent == "remove_item":
+                q = _msg(lang,
+                         en=("I couldn't find that item in your cart — which item should I remove? "
+                             "Tell me its name." if named else
+                             "Which item in your cart should I remove? Tell me its name."),
+                         hinglish=("Wo item cart me nahi mila — kaunsi item hataun? Naam batao."
+                                   if named else
+                                   "Cart me kaunsi item hataun? Item ka naam batao."))
+            else:
+                q = _msg(lang,
+                         en="Which item in your cart should I change? Tell me its name.",
+                         hinglish="Cart me kaunsi item change karun? Item ka naam batao.")
+            return finish(_clarify(state, slots, trace, q)[0])
         if slots.intent == "edit_quantity" and slots.quantity is None:
             return finish(_clarify(state, slots, trace, _msg(lang,
                                     en=f"What quantity of {target['name']} should I make it?",

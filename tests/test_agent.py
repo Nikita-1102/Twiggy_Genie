@@ -357,6 +357,29 @@ def test_remove_item_flow_and_remove_from_empty_cart():
     assert empty["cart"]["items"] == [] and "empty" in empty["reply"]
 
 
+def test_remove_nonmatching_dish_does_not_remove_only_cart_item():
+    user = make_user()
+    fake = FakeExtractor([dosa_slots()])
+    agent.run_turn(user, {}, "order a dosa", fake)
+    t = agent.run_turn(user, {}, "remove paneer",
+                       FakeExtractor([Slots(intent="remove_item", dish_query="paneer")]))
+    assert [i["dish_id"] for i in t["cart"]["items"]] == ["D0001"]
+    assert t["state"]["awaiting"] == "clarify" and "which item should I remove" in t["reply"]
+    assert "Item removed" not in t["reply"]
+
+
+def test_remove_wording_is_intent_specific_when_item_unclear():
+    user = make_user(budget=5000)
+    menu = commerce.get_menu(user, "R001")["dishes"][:2]
+    for d in menu:
+        commerce.add_to_cart(user, d["id"], 1)
+    t = agent.run_turn(user, {}, "remove an item",
+                       FakeExtractor([Slots(intent="remove_item")]))
+    assert t["state"]["awaiting"] == "clarify" and "should I remove" in t["reply"]
+    assert "should I change" not in t["reply"]
+    assert len(t["cart"]["items"]) == 2
+
+
 def test_clarify_continuation_merges_pending_slots():
     user = make_user(budget=5000)
     fake = FakeExtractor([
