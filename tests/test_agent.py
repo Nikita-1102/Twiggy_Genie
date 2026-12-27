@@ -462,3 +462,15 @@ def test_tampered_state_never_places_or_crashes():
     bogus_clarify = {"awaiting": "clarify", "pending_slots": {"intent": 123, "quantity": "x"}}
     ok = agent.run_turn(fresh, bogus_clarify, "order a dosa", FakeExtractor([dosa_slots()]))
     assert ok["state"]["awaiting"] == "confirm"
+
+
+def test_city_changed_before_place_is_blocked():
+    # ARCHITECTURE section 7/9: city is re-validated at placement.
+    user = make_user()  # Bengaluru cart
+    fake = FakeExtractor([dosa_slots()])
+    t1 = agent.run_turn(user, {}, "order a dosa", fake)
+    assert t1["state"]["awaiting"] == "confirm"
+    moved = dict(user, city="Mumbai")  # profile reloaded next turn, city changed
+    t2 = agent.run_turn(moved, t1["state"], "yes", fake)
+    assert t2["order"] is None and orders.list_orders(user) == []
+    assert "CITY_MISMATCH" in t2["reply"]

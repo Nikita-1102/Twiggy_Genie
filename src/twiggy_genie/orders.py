@@ -70,6 +70,8 @@ def preview_order(user: dict, acknowledge_budget: bool = False) -> dict:
             restaurant = cur.fetchone()
             if not restaurant["is_open"]:
                 raise CommerceError("RESTAURANT_CLOSED", "This restaurant is closed.")
+            if restaurant["city"] != user.get("city"):
+                raise CommerceError("CITY_MISMATCH", "Restaurant is in a different city than your delivery city.")
 
             total = sum(i["quantity"] * i["unit_price"] for i in items)
             eta = _order_eta(items, restaurant, user)
@@ -144,6 +146,8 @@ def place_order(user: dict, confirmation_id: str) -> dict:
             restaurant = cur.fetchone()
             if not restaurant["is_open"]:
                 raise CommerceError("RESTAURANT_CLOSED", "This restaurant is closed.")
+            if restaurant["city"] != user.get("city"):
+                raise CommerceError("CITY_MISMATCH", "Restaurant is in a different city than your delivery city.")
 
             # Atomic single-use consume: only one placement can win this UPDATE.
             cur.execute(
