@@ -101,3 +101,20 @@ def test_order_stream_unknown_order_emits_error_event(monkeypatch):
     events = parse_events(r.text)
     assert events == [("error", {"code": "ORDER_NOT_FOUND",
                                   "message": "Order not found."})]
+
+
+def test_root_serves_ui_and_static_assets():
+    client = TestClient(app)
+    page = client.get("/")
+    assert page.status_code == 200
+    for marker in ("Twiggy Genie", 'id="chat-form"', 'id="cart-panel"', 'id="trace-list"'):
+        assert marker in page.text
+
+    js = client.get("/static/app.js")
+    assert js.status_code == 200
+    for fn in ("renderCart", "renderTrace", "EventSource", "AbortController"):
+        assert fn in js.text
+    assert "localStorage" not in js.text  # tokens stay in the httpOnly cookie only
+
+    css = client.get("/static/style.css")
+    assert css.status_code == 200 and "grid-template-columns" in css.text
