@@ -395,9 +395,14 @@ def run_turn(user: dict, state: dict | None, text: str, extract_fn) -> dict:
         _trace(trace, "decide", "ok", "user_denied")
         return finish(denied_reply())
 
-    if slots.intent == "unclear" or (
-        slots.intent == "order" and not (slots.dish_query or slots.cuisine or slots.restaurant_name or slots.dish_id)
-    ):
+    # An order with only filter slots (spice/budget/ETA/diet, e.g. "something
+    # spicy under 300") is still actionable: search can rank by those alone.
+    _actionable = any([
+        slots.dish_query, slots.cuisine, slots.restaurant_name, slots.dish_id,
+        slots.spice, slots.diet, slots.max_total, slots.max_eta_minutes,
+        slots.quantity, slots.allergens,
+    ])
+    if slots.intent == "unclear" or (slots.intent == "order" and not _actionable):
         return finish(_clarify(state, slots, trace, _msg(lang,
                                 en=("Tell me a bit more — what would you like to eat? Name a dish or cuisine, "
                                     "the quantity and your budget, and I'll find safe options."),
@@ -407,9 +412,11 @@ def run_turn(user: dict, state: dict | None, text: str, extract_fn) -> dict:
     if slots.intent in ("edit_quantity", "remove_item"):
         cart = _safe_cart(user)
         if not cart["items"]:
-            state["awaiting"] = None
-            return finish(_msg(lang, en="Your cart is empty — add something first, then you can change it.",
-                               hinglish="Cart khaali hai — pehle kuch add karo, phir change kar sakte ho."))
+            # No referent to edit ("make it two" with nothing ordered): ask one
+            # clarifying question (ARCH decide table), place/change nothing.
+            return finish(_clarify(state, slots, trace, _msg(lang,
+                                    en="Your cart is empty — what would you like to order? Tell me a dish or cuisine name.",
+                                    hinglish="Cart khaali hai — kya order karna hai? Dish ya cuisine ka naam batao."))[0])
         target = _resolve_cart_item(cart, slots)
         if target is None:
             return finish(_clarify(state, slots, trace, _msg(lang,

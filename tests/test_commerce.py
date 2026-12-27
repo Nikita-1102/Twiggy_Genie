@@ -116,6 +116,25 @@ def test_search_dishes_intent1_constraints():
         assert "peanut" not in [a.lower() for a in d["allergens"]]
 
 
+def test_search_matches_plural_query_tokens():
+    # Plural query tokens must match singular dish names. (Intent 5 asks for
+    # Pune, where the dataset has no Paneer Biryani at all — a dataset gap the
+    # eval reports honestly; Hyderabad is where the dish actually exists.)
+    user = make_user(diet="veg", city="Hyderabad")
+    results = commerce.search_dishes(user, query="paneer biryanis")
+    assert results and all("paneer" in d["name"].lower() for d in results)
+
+
+def test_jain_user_cart_view_does_not_crash():
+    # Regression (found by Step 11 eval, intent 9): _cart_view must select
+    # jain_friendly, or passes_diet KeyErrors for jain users at add/get cart.
+    user = make_user(diet="jain", city="Delhi")
+    dish_id = commerce.search_dishes(user)[0]["id"]
+    cart = commerce.add_to_cart(user, dish_id)
+    assert cart["items"][0]["eligible"] is True
+    assert commerce.get_cart(user)["items"][0]["dish_id"] == dish_id
+
+
 def test_add_to_cart_and_total():
     user = make_user(diet="veg")
     cart = commerce.add_to_cart(user, "D0001", quantity=2)

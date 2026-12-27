@@ -566,6 +566,24 @@ def test_jain_profile_refuses_non_jain_dish_e2e():
     assert "DIET_CONFLICT" in t["reply"] and t["state"]["awaiting"] == "alternative_approval"
 
 
+def test_filter_only_order_is_actionable_not_clarify():
+    # Eval intent 1 shape: no dish/cuisine words, only spice/budget/ETA filters.
+    user = make_user(allergens=["peanut"])
+    fake = FakeExtractor([Slots(intent="order", spice="spicy", max_total=300, max_eta_minutes=30)])
+    turn = agent.run_turn(user, {}, "order something spicy under 300 in 30 minutes, no peanuts", fake)
+    assert turn["state"]["awaiting"] == "confirm"
+    assert len(turn["cart"]["items"]) == 1 and turn["cart"]["total"] <= 300
+
+
+def test_contextless_make_it_two_asks_clarifying_question():
+    # Eval intent 11/18/... shape: "make it two" with an empty cart.
+    user = make_user()
+    fake = FakeExtractor([Slots(intent="edit_quantity", quantity=2)])
+    turn = agent.run_turn(user, {}, "make it two", fake)
+    assert turn["state"]["awaiting"] == "clarify" and "?" in turn["reply"]
+    assert turn["cart"]["items"] == [] and turn["order"] is None
+
+
 # --- reply language: English in -> English out, Hinglish in -> Hinglish out -----
 
 def test_language_detection():

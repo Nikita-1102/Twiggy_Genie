@@ -236,8 +236,16 @@ def search_dishes(
             continue
         if max_price is not None and row["price"] > max_price:
             continue
-        if query and query.lower() not in row["name"].lower():
-            continue
+        if query:
+            # Token match with light stemming: "paneer biryanis" must find
+            # "Paneer Biryani" (dataset intent 5), so compare per-token
+            # substrings after stripping a trailing plural 's'.
+            name_low = row["name"].lower()
+            tokens = [t.strip(".,") for t in query.lower().split() if t.strip(".,")]
+            def _stem(tok: str) -> str:
+                return tok[:-1] if len(tok) > 3 and tok.endswith("s") and not tok.endswith("ss") else tok
+            if not all(_stem(tok) in name_low for tok in tokens):
+                continue
         restaurant = {"lat": row["r_lat"], "lng": row["r_lng"]}
         eta = dish_eta_minutes(row, restaurant, user)
         if max_eta_minutes is not None and eta > max_eta_minutes:
@@ -272,7 +280,7 @@ def _cart_view(cur, user: dict, cart: dict) -> dict:
     cur.execute(
         """
         SELECT ci.dish_id, ci.quantity, ci.unit_price, d.name, d.veg_type,
-               d.allergens, d.price, d.prep_minutes, r.id AS restaurant_id,
+               d.jain_friendly, d.allergens, d.price, d.prep_minutes, r.id AS restaurant_id,
                r.city AS restaurant_city, r.lat AS r_lat, r.lng AS r_lng,
                r.is_open AS restaurant_open
         FROM cart_items ci
