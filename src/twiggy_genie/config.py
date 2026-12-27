@@ -14,8 +14,6 @@ from pydantic import BaseModel, Field
 
 class Settings(BaseModel):
     database_url: str = Field(min_length=1)
-    openrouter_api_key: str | None = None
-    openrouter_model: str = "openai/gpt-4o-mini"
     # Step 9 LLM providers (user-locked): Gemini primary, Groq fallback.
     gemini_api_key: str | None = None
     gemini_model: str = "gemini-3.5-flash-lite"
@@ -38,8 +36,6 @@ def get_settings() -> Settings:
 
     return Settings(
         database_url=database_url,
-        openrouter_api_key=os.getenv("OPENROUTER_API_KEY") or None,
-        openrouter_model=os.getenv("OPENROUTER_MODEL") or "openai/gpt-4o-mini",
         gemini_api_key=os.getenv("GEMINI_API_KEY") or None,
         gemini_model=os.getenv("GEMINI_MODEL") or "gemini-3.5-flash-lite",
         groq_api_key=os.getenv("GROQ_API_KEY") or None,

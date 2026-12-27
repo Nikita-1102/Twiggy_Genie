@@ -598,11 +598,13 @@ loop:
      threshold* when the text gives no cap; and **₹2,000 is always an ask-again
      threshold** regardless of both (brief M5) — enforced by `preview_order`'s
      `acknowledge_budget` flow in §7, modelled in the step-3 table below.
-   - **Model choice:** the LLM endpoint/model come from `OPENROUTER_MODEL` (code
-     default `openai/gpt-4o-mini`). Step 9 must verify structured-output support on
-     the chosen model with a live test before locking it; eval cost (§13) is reported
-     only when the provider returns usage cost, otherwise token counts are reported
-     and cost is marked unavailable — honest numbers over invented ones.
+   - **Model choice (locked at Step 9 after live verification):** Gemini
+     (`GEMINI_MODEL=gemini-3.5-flash-lite`) is the primary extractor and Groq
+     (`GROQ_MODEL=openai/gpt-oss-120b`, strict JSON schema) the fallback; the
+     earlier `gemini-helium` candidate was dropped after live 503/timeouts.
+     Eval cost (§13) is reported only when the provider returns usage cost —
+     our wrapper returns none, so cost/tokens are marked unavailable:
+     honest numbers over invented ones.
 3. **Decide** (`ClarifyOrActStrategy`):
 
    | Situation | Action |
@@ -724,7 +726,8 @@ platform is verified at Step 12, not assumed here). No other infrastructure is r
 
 1. Provision the managed PostgreSQL 18 instance; note its connection string.
 2. Set environment variables on the platform (never in the repository):
-   `DATABASE_URL`, `OPENROUTER_API_KEY`, `OPENROUTER_MODEL` (see `.env.example`).
+   `DATABASE_URL`, `GEMINI_API_KEY`, `GEMINI_MODEL`, `GROQ_API_KEY`,
+   `GROQ_MODEL` (see `.env.example`).
 3. Deploy the single service (any container platform: Render, Railway, Fly.io, or a
    plain VM running `uv run uvicorn twiggy_genie.app:app` behind HTTPS).
 4. Run schema + seed **once** (`schema.sql` + `scripts/seed_db.py`); the seed is
@@ -806,16 +809,16 @@ small commit per step, no push until the end.
 |---|---|---|
 | 1 | Foundation: `.gitignore`, env files, PostgreSQL 18 Compose | ✔ committed (`4110d1f`) |
 | 2 | Dependencies, `config.py`, `database.py`, smoke test | ✔ committed (`496d8f5`) |
-| 3 | Schema + seed (counts 120/3000 verified) | Next |
-| 4 | Auth, profile, `/api/eval/token` contract | Planned |
-| 5 | Commerce service (ETA, filters, ranking, cart) + unit tests | Planned |
-| 6 | FastAPI REST API + Postman collection | Planned |
-| 7 | Preview/confirmation, place/track/cancel, simulator | Planned |
-| 8 | MCP server (`/mcp`, 8 tools) verified in MCP Inspector | Planned |
-| 9 | Genie agent workflow (clarify/refuse/confirm, multi-turn) | Planned |
-| 10 | Web UI (static HTML/CSS/JS served by FastAPI): streaming chat, tool trace, live cart + tracking; httpOnly-cookie session | Planned |
-| 11 | Eval script (40 intents) + trap cases, results in README | Planned |
-| 12 | README/ARCHITECTURE finalisation, deployment, full regression | Planned |
+| 3 | Schema + seed (counts 120/3000 verified) | ✔ committed (`f5db10a`) |
+| 4 | Auth, profile, `/api/eval/token` contract | ✔ committed (`8f3550f`) |
+| 5 | Commerce service (ETA, filters, ranking, cart) + unit tests | ✔ committed (`65e8680`) |
+| 6 | FastAPI REST API + Postman collection | ✔ committed (`b99c79f`) |
+| 7 | Preview/confirmation, place/track/cancel, simulator | ✔ committed (`5029d4c`) |
+| 8 | MCP server (`/mcp`, 8 tools) verified in MCP Inspector | ✔ committed (`7101605`) |
+| 9 | Genie agent workflow (clarify/refuse/confirm, multi-turn) | ✔ committed (`0313793` + hardening) |
+| 10 | Web UI (static HTML/CSS/JS served by FastAPI): streaming chat, tool trace, live cart + tracking; httpOnly-cookie session | ✔ committed (`fa2d288`, `03ee912`) |
+| 11 | Eval script (40 intents) + trap cases, results in README | ✔ committed (`3a2ce71`): 36/40 pass, 0 constraint violations |
+| 12 | README/ARCHITECTURE finalisation, deployment, full regression | ✔ committed (this step) |
 | 13 (optional, bonus) | G2 preference memory ("your usual"), voice ordering, Hinglish prompts, group-order shared cart, time/weather suggestions — each behind the same guardrails | Planned (bonus) |
 
 ## 18. Frontend
