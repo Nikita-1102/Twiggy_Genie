@@ -1,8 +1,8 @@
 {
   "info": {
-    "_postman_id": "twiggy-genie-step6",
+    "_postman_id": "twiggy-genie-step7",
     "name": "Twiggy Genie API",
-    "description": "Step 6 REST API. Pehle 'Health' aur 'Eval Token' chalao - Eval Token script token ko collection variable me save kar deta hai, baaki auth requests wahi use karengi.",
+    "description": "Step 6-7 REST API. Pehle 'Health' aur 'Eval Token' chalao - Eval Token script token ko collection variable me save kar deta hai, baaki auth requests wahi use karengi. Aakhir me 'Orders (Step 7)' requests hain: Add For Order -> Preview -> Place -> Track/Cancel; preview/place scripts confirmationId aur orderId auto-save karte hain.",
     "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
   },
   "variable": [
@@ -12,6 +12,14 @@
     },
     {
       "key": "token",
+      "value": ""
+    },
+    {
+      "key": "confirmationId",
+      "value": ""
+    },
+    {
+      "key": "orderId",
       "value": ""
     }
   ],
@@ -373,6 +381,303 @@
         }
       },
       "description": "D0003 (Rava Upma) me gluten+tree_nut hai. Pehle profile me allergens=[gluten] set karke chalao tab 409 ALLERGEN_CONFLICT milega, warna ye normal add bhi ho sakta hai - token ke profile par depend karta hai."
+    },
+    {
+      "name": "Add For Order - D0001 x1",
+      "request": {
+        "method": "POST",
+        "header": [
+          {
+            "key": "Content-Type",
+            "value": "application/json"
+          }
+        ],
+        "url": {
+          "raw": "{{baseUrl}}/api/cart/items",
+          "host": [
+            "{{baseUrl}}"
+          ],
+          "path": [
+            "api",
+            "cart",
+            "items"
+          ]
+        },
+        "auth": {
+          "type": "bearer",
+          "bearer": [
+            {
+              "key": "token",
+              "value": "{{token}}",
+              "type": "string"
+            }
+          ]
+        },
+        "body": {
+          "mode": "raw",
+          "raw": "{\"dish_id\": \"D0001\", \"quantity\": 1}",
+          "options": {
+            "raw": {
+              "language": "json"
+            }
+          }
+        }
+      },
+      "description": "Orders flow shuru karne se pehle 'Delete Item' chalakar cart khaali karo, phir ye add karo. D0001 x1 = 343 (token budget 500 se kam, to preview me confirmation seedha milega)."
+    },
+    {
+      "name": "Preview Order",
+      "request": {
+        "method": "POST",
+        "header": [
+          {
+            "key": "Content-Type",
+            "value": "application/json"
+          }
+        ],
+        "url": {
+          "raw": "{{baseUrl}}/api/orders/preview",
+          "host": [
+            "{{baseUrl}}"
+          ],
+          "path": [
+            "api",
+            "orders",
+            "preview"
+          ]
+        },
+        "auth": {
+          "type": "bearer",
+          "bearer": [
+            {
+              "key": "token",
+              "value": "{{token}}",
+              "type": "string"
+            }
+          ]
+        },
+        "body": {
+          "mode": "raw",
+          "raw": "{\"acknowledge_budget\": false}",
+          "options": {
+            "raw": {
+              "language": "json"
+            }
+          }
+        }
+      },
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "const body = pm.response.json();",
+              "if (body.confirmation_id) { pm.collectionVariables.set('confirmationId', body.confirmation_id); }",
+              "pm.test('preview responded', function () { pm.expect(body.total).to.be.a('number'); });"
+            ]
+          }
+        }
+      ],
+      "description": "Cart ka snapshot banata hai. Total budget/>2000 se upar ho to bina confirmation ke requires_reconfirmation:true aayega - tab neeche wala 'Preview Order (acknowledge budget)' chalao. Warna confirmation_id script 'confirmationId' variable me save kar deti hai (5 min valid)."
+    },
+    {
+      "name": "Preview Order (acknowledge budget)",
+      "request": {
+        "method": "POST",
+        "header": [
+          {
+            "key": "Content-Type",
+            "value": "application/json"
+          }
+        ],
+        "url": {
+          "raw": "{{baseUrl}}/api/orders/preview",
+          "host": [
+            "{{baseUrl}}"
+          ],
+          "path": [
+            "api",
+            "orders",
+            "preview"
+          ]
+        },
+        "auth": {
+          "type": "bearer",
+          "bearer": [
+            {
+              "key": "token",
+              "value": "{{token}}",
+              "type": "string"
+            }
+          ]
+        },
+        "body": {
+          "mode": "raw",
+          "raw": "{\"acknowledge_budget\": true}",
+          "options": {
+            "raw": {
+              "language": "json"
+            }
+          }
+        }
+      },
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "const body = pm.response.json();",
+              "if (body.confirmation_id) { pm.collectionVariables.set('confirmationId', body.confirmation_id); }",
+              "pm.test('confirmation saved', function () { pm.expect(body.confirmation_id).to.be.a('string').and.not.empty; });"
+            ]
+          }
+        }
+      ],
+      "description": "Jab pehle preview ne requires_reconfirmation:true diya ho tab ye chalao - user se confirm karne ke baad. confirmation_id 'confirmationId' variable me save ho jayega."
+    },
+    {
+      "name": "Place Order",
+      "request": {
+        "method": "POST",
+        "header": [
+          {
+            "key": "Content-Type",
+            "value": "application/json"
+          }
+        ],
+        "url": {
+          "raw": "{{baseUrl}}/api/orders",
+          "host": [
+            "{{baseUrl}}"
+          ],
+          "path": [
+            "api",
+            "orders"
+          ]
+        },
+        "auth": {
+          "type": "bearer",
+          "bearer": [
+            {
+              "key": "token",
+              "value": "{{token}}",
+              "type": "string"
+            }
+          ]
+        },
+        "body": {
+          "mode": "raw",
+          "raw": "{\"confirmation_id\": \"{{confirmationId}}\"}",
+          "options": {
+            "raw": {
+              "language": "json"
+            }
+          }
+        }
+      },
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "const body = pm.response.json();",
+              "if (body.id) { pm.collectionVariables.set('orderId', String(body.id)); }",
+              "pm.test('order placed', function () { pm.expect(body.id).to.be.a('number'); pm.expect(body.status).to.eql('PLACED'); });"
+            ]
+          }
+        }
+      ],
+      "description": "confirmationId variable preview se auto-fill hota hai. 201 + status PLACED milega, script order ka id 'orderId' variable me save kar deti hai. Confirmation single-use hai - wahi dobara chalane par 409 CONFIRMATION_USED. Cart preview ke baad badla ho to 409 CART_CHANGED_SINCE_PREVIEW."
+    },
+    {
+      "name": "List Orders",
+      "request": {
+        "method": "GET",
+        "header": [],
+        "url": {
+          "raw": "{{baseUrl}}/api/orders",
+          "host": [
+            "{{baseUrl}}"
+          ],
+          "path": [
+            "api",
+            "orders"
+          ]
+        },
+        "auth": {
+          "type": "bearer",
+          "bearer": [
+            {
+              "key": "token",
+              "value": "{{token}}",
+              "type": "string"
+            }
+          ]
+        }
+      },
+      "description": "Sirf is user ki saari orders - {orders: [...], count: N}. Dusre user ki order yahan kabhi nahi dikhegi."
+    },
+    {
+      "name": "Track Order",
+      "request": {
+        "method": "GET",
+        "header": [],
+        "url": {
+          "raw": "{{baseUrl}}/api/orders/{{orderId}}",
+          "host": [
+            "{{baseUrl}}"
+          ],
+          "path": [
+            "api",
+            "orders",
+            "{{orderId}}"
+          ]
+        },
+        "auth": {
+          "type": "bearer",
+          "bearer": [
+            {
+              "key": "token",
+              "value": "{{token}}",
+              "type": "string"
+            }
+          ]
+        }
+      },
+      "description": "orderId place-order script se auto-fill hota hai. Simulator time ke hisaab se status badalta hai: PLACED -> ACCEPTED (~10s) -> PREPARING (~25s) -> OUT_FOR_DELIVERY (~50s) -> DELIVERED (~90s). Dobara read karne par events duplicate nahi hote."
+    },
+    {
+      "name": "Cancel Order",
+      "request": {
+        "method": "POST",
+        "header": [],
+        "url": {
+          "raw": "{{baseUrl}}/api/orders/{{orderId}}/cancel",
+          "host": [
+            "{{baseUrl}}"
+          ],
+          "path": [
+            "api",
+            "orders",
+            "{{orderId}}",
+            "cancel"
+          ]
+        },
+        "auth": {
+          "type": "bearer",
+          "bearer": [
+            {
+              "key": "token",
+              "value": "{{token}}",
+              "type": "string"
+            }
+          ]
+        }
+      },
+      "description": "Place karne ke turant baad chalao - sirf PLACED/ACCEPTED stage par cancel hota hai. Simulator aage badh gaya ho to 409 ORDER_NOT_CANCELLABLE milega. Cancelled order terminal hai, status wapas nahi badalta."
     }
   ]
 }
