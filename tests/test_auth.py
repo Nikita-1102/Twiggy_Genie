@@ -44,6 +44,29 @@ def test_signup_login_profile_and_cookie():
     assert row[0].startswith("$argon2") and "supersecret1" not in row[0]
 
 
+def test_logout_revokes_cookie_and_bearer_token():
+    fresh = TestClient(app)  # own cookie jar, isolated from module client
+    email = f"logout-{uuid.uuid4().hex[:8]}@example.com"
+    r = fresh.post("/api/auth/signup", json={
+        "email": email, "password": "supersecret1", "diet": "veg", "city": "Bengaluru",
+    })
+    assert r.status_code == 201, r.text
+    token = r.json()["token"]
+    assert fresh.get("/api/profile").status_code == 200  # web cookie works
+
+    out = fresh.post("/api/auth/logout")
+    assert out.status_code == 200 and out.json() == {"status": "ok"}
+    assert "twiggy_token=" in out.headers.get("set-cookie", "")  # cookie cleared
+
+    # Revoked server-side: neither the cookie jar nor the bearer token works.
+    assert fresh.get("/api/profile").status_code == 401
+    bearer = fresh.get("/api/profile", headers={"Authorization": f"Bearer {token}"})
+    assert bearer.status_code == 401
+
+    # Idempotent: logging out again (no valid token) still succeeds.
+    assert fresh.post("/api/auth/logout").status_code == 200
+
+
 def test_duplicate_signup_rejected():
     email = f"dup-{uuid.uuid4().hex[:8]}@example.com"
     payload = {"email": email, "password": "supersecret1", "diet": "nonveg"}

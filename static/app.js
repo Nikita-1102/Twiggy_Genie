@@ -233,8 +233,37 @@ function resetSessionView() {
   $("tracking-empty").hidden = false;
 }
 
+function profileLabel(user) {
+  const name = (user.name || "").trim();
+  return name || user.email;
+}
+
+function closeProfileMenu(returnFocus = false) {
+  const menu = $("profile-menu");
+  if (menu.hidden) return;
+  menu.hidden = true;
+  $("profile-toggle").setAttribute("aria-expanded", "false");
+  if (returnFocus) $("profile-toggle").focus();
+}
+
+function showAppView() {
+  $("auth-panel").hidden = true;
+  $("app-shell").hidden = false;
+  $("topbar-actions").hidden = false;
+}
+
+function showAuthView(statusText) {
+  closeProfileMenu();
+  $("app-shell").hidden = true;
+  $("topbar-actions").hidden = true;
+  $("auth-panel").hidden = false;
+  if (statusText != null) $("auth-status").textContent = statusText;
+}
+
 function fillProfile(user) {
-  $("profile-panel").hidden = false;
+  $("profile-toggle").textContent = `👤 ${profileLabel(user)} ▾`;
+  $("profile-summary").textContent = `${user.email} · ${user.diet} · ${user.city || "no city"}`;
+  $("profile-name").value = user.name || "";
   $("profile-diet").value = user.diet;
   $("profile-allergens").value = (user.allergens || []).join(", ");
   if (user.city) $("profile-city").value = user.city;
@@ -267,11 +296,11 @@ async function onAuthSubmit(ev) {
         body: JSON.stringify({ email, password }),
       })).user;
     }
-    $("auth-status").textContent = `Logged in as ${user.email} (${user.diet}, ${user.city || "no city"}).`;
     fillProfile(user);
     resetSessionView();
     agentState = {};
     updateQuickActions();
+    showAppView();
     await refreshCart();
   } catch (err) {
     $("auth-status").textContent = err.message;
@@ -285,6 +314,8 @@ async function onProfileSubmit(ev) {
     allergens: parseList($("profile-allergens").value),
     city: $("profile-city").value,
   };
+  const name = $("profile-name").value.trim();
+  if (name) payload.name = name;
   const address = $("profile-address").value.trim();
   if (address) payload.address = address;
   const budget = intOrNull($("profile-budget").value);
@@ -298,6 +329,25 @@ async function onProfileSubmit(ev) {
   }
 }
 
+async function onLogout() {
+  closeProfileMenu();
+  try {
+    await apiJson("/api/auth/logout", { method: "POST" });
+  } catch {
+    // Clear the local view either way; the cookie is httpOnly so only the
+    // server can clear it, and a reload re-checks the session via /api/profile.
+  }
+  if (abortController) abortController.abort();
+  agentState = {};
+  updateQuickActions();
+  resetSessionView();
+  renderCart({ items: [] });
+  $("chat-input").value = "";
+  $("auth-form").reset();
+  showAuthView("Logged out. Login or sign up to start a session.");
+  $("email").focus();
+}
+
 // ---------- Wiring ----------
 
 $("auth-mode").addEventListener("click", () => {
@@ -309,6 +359,19 @@ $("auth-mode").addEventListener("click", () => {
 });
 $("auth-form").addEventListener("submit", onAuthSubmit);
 $("profile-form").addEventListener("submit", onProfileSubmit);
+$("profile-toggle").addEventListener("click", (ev) => {
+  ev.stopPropagation();
+  const menu = $("profile-menu");
+  menu.hidden = !menu.hidden;
+  $("profile-toggle").setAttribute("aria-expanded", String(!menu.hidden));
+});
+document.addEventListener("click", (ev) => {
+  if (!$("profile-menu").hidden && !ev.target.closest(".profile-wrap")) closeProfileMenu();
+});
+document.addEventListener("keydown", (ev) => {
+  if (ev.key === "Escape") closeProfileMenu(true);
+});
+$("logout-button").addEventListener("click", onLogout);
 $("refresh-cart").addEventListener("click", refreshCart);
 $("abort-button").addEventListener("click", () => abortController && abortController.abort());
 $("quick-yes").addEventListener("click", () => sendChat("yes"));
@@ -325,10 +388,10 @@ $("chat-form").addEventListener("submit", (ev) => {
 (async function init() {
   try {
     const user = await apiJson("/api/profile");
-    $("auth-status").textContent = `Logged in as ${user.email} (${user.diet}, ${user.city || "no city"}).`;
     fillProfile(user);
+    showAppView();
     await refreshCart();
   } catch {
-    $("auth-status").textContent = "Login or sign up to start a session.";
+    showAuthView("Login or sign up to start a session.");
   }
 })();

@@ -9,6 +9,7 @@
 }
 
 * { box-sizing: border-box; }
+[hidden] { display: none !important; }
 
 body {
   margin: 0;
@@ -19,9 +20,68 @@ body {
 }
 
 header, main, footer { max-width: 1100px; margin: 0 auto; padding: 1rem; }
-header p, footer p { color: var(--muted); }
+footer p { color: var(--muted); }
 h1 { margin-bottom: 0.25rem; }
 h2 { font-size: 1.05rem; margin-top: 0; }
+
+/* Topbar (brand always visible; actions only when logged in) */
+header.topbar {
+  max-width: none;
+  position: sticky;
+  top: 0;
+  z-index: 20;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1rem;
+  padding: 0.65rem 1.25rem;
+  background: #fff;
+  border-bottom: 1px solid var(--line);
+}
+.brand h1 { margin: 0; font-size: 1.25rem; }
+.brand p { margin: 0.1rem 0 0; font-size: 0.85rem; color: var(--muted); }
+.topbar-actions { display: flex; gap: 0.5rem; align-items: center; }
+.profile-wrap { position: relative; }
+#profile-toggle {
+  background: #fff; color: var(--accent); font-weight: 600;
+  max-width: 46vw; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+#logout-button { background: #fff; color: var(--error); border-color: #e7b7bc; }
+.profile-menu {
+  position: absolute;
+  right: 0;
+  top: calc(100% + 0.55rem);
+  width: min(340px, calc(100vw - 2rem));
+  max-height: calc(100vh - 7rem);
+  overflow: auto;
+  background: #fff;
+  border: 1px solid var(--line);
+  border-radius: 0.6rem;
+  box-shadow: 0 14px 36px rgba(15, 23, 42, 0.18);
+  padding: 1rem;
+  z-index: 30;
+}
+.profile-menu p { margin: 0.55rem 0; }
+.profile-summary { font-weight: 700; margin-top: 0; }
+
+/* Login screen (logged out: only this is visible) */
+.auth-screen {
+  display: flex;
+  justify-content: center;
+  background: transparent;
+  border: 0;
+  box-shadow: none;
+  padding: 2.5rem 1rem;
+}
+.auth-card {
+  width: min(460px, 100%);
+  background: #fff;
+  border: 1px solid var(--line);
+  border-radius: 0.6rem;
+  box-shadow: 0 8px 24px rgba(15, 23, 42, 0.08);
+  padding: 1.25rem;
+}
+.auth-card h2 { text-align: center; }
 
 section {
   background: #fff;
@@ -115,4 +175,6 @@ button:disabled { opacity: 0.5; cursor: default; }
 
 @media (max-width: 820px) {
   .layout { grid-template-columns: 1fr; }
+  .brand p { display: none; }
+  header.topbar { padding: 0.6rem 0.8rem; }
 }

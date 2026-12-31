@@ -109,10 +109,16 @@ def test_root_serves_ui_and_static_assets():
     assert page.status_code == 200
     for marker in ("Twiggy Genie", 'id="chat-form"', 'id="cart-panel"', 'id="trace-list"'):
         assert marker in page.text
+    # Login-first layout: topbar actions (profile dropdown + logout), app shell
+    # hidden until login, profile form inside the dropdown.
+    for marker in ('id="topbar-actions"', 'id="profile-toggle"', 'id="profile-menu"',
+                   'id="logout-button"', 'id="app-shell"', 'id="profile-name"'):
+        assert marker in page.text
 
     js = client.get("/static/app.js")
     assert js.status_code == 200
-    for fn in ("renderCart", "renderTrace", "EventSource", "AbortController", "resetSessionView"):
+    for fn in ("renderCart", "renderTrace", "EventSource", "AbortController",
+               "resetSessionView", "showAppView", "showAuthView", "onLogout"):
         assert fn in js.text
     assert "localStorage" not in js.text  # tokens stay in the httpOnly cookie only
 

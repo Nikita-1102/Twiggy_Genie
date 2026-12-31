@@ -83,6 +83,18 @@ def get_user_by_token(plain_token: str) -> dict | None:
             return cur.fetchone()
 
 
+def revoke_token(plain_token: str | None) -> bool:
+    """Delete the stored token row so the token stops working everywhere."""
+    if not plain_token:
+        return False
+    with get_connection() as conn:
+        cur = conn.execute(
+            "DELETE FROM auth_tokens WHERE token_hash = %s",
+            (hash_token(plain_token),),
+        )
+        return cur.rowcount > 0
+
+
 def update_profile(user_id: int, fields: dict) -> dict:
     """Apply only whitelisted profile fields (values always parameterised)."""
     updates = {k: v for k, v in fields.items() if k in PROFILE_FIELDS}

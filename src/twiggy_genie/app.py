@@ -142,6 +142,24 @@ def login(payload: LoginRequest, response: Response) -> dict:
     return {"token": token, "token_type": "bearer", "user": public_user(user)}
 
 
+@app.post("/api/auth/logout")
+def logout(request: Request, response: Response) -> dict:
+    """Revoke the current token (cookie or bearer) and clear the web cookie.
+
+    Idempotent: logging out with no/invalid token still clears the cookie.
+    """
+    authorization = request.headers.get("Authorization", "")
+    token = (
+        authorization.removeprefix("Bearer ").strip()
+        if authorization.startswith("Bearer ")
+        else request.cookies.get(WEB_COOKIE)
+    )
+    if token:
+        auth.revoke_token(token)
+    response.delete_cookie(key=WEB_COOKIE, path="/", httponly=True, samesite="lax")
+    return {"status": "ok"}
+
+
 @app.get("/api/profile")
 def get_profile(user: CurrentUser) -> dict:
     return public_user(user)
