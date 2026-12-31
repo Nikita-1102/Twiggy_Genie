@@ -176,5 +176,28 @@ button:disabled { opacity: 0.5; cursor: default; }
 @media (max-width: 820px) {
   .layout { grid-template-columns: 1fr; }
   .brand p { display: none; }
-  header.topbar { padding: 0.6rem 0.8rem; }
+  header.topbar { padding: 0.6rem 0.8rem; gap: 0.5rem; }
+  .brand { min-width: 0; }
+  .topbar-actions { gap: 0.35rem; min-width: 0; }
+  .profile-wrap { min-width: 0; }
+  #profile-toggle { max-width: 34vw; padding: 0.45rem 0.55rem; }
+  #logout-button { padding: 0.45rem 0.55rem; }
+  /* Anchor to the viewport on small screens: the wrap sits mid-topbar,
+     so right:0 would push a 340px menu off the left edge on phones. */
+  .profile-menu {
+    position: fixed;
+    top: 4.25rem;
+    left: 0.75rem;
+    right: 0.75rem;
+    width: auto;
+    max-height: calc(100vh - 5.5rem);
+    max-height: calc(100dvh - 5.5rem);
+  }
+  input, select, button { min-height: 44px; }
+}
+
+@media (max-width: 480px) {
+  header.topbar { padding: 0.6rem; }
+  .brand h1 { font-size: 1.05rem; }
+  #profile-toggle { max-width: 30vw; }
 }
