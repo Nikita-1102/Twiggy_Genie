@@ -599,6 +599,32 @@ def test_filter_only_order_is_actionable_not_clarify():
     assert len(turn["cart"]["items"]) == 1 and turn["cart"]["total"] <= 300
 
 
+def test_unclear_filter_only_request_searches_instead_of_clarifying():
+    # Live extractor labels "something spicy under 300" unclear (no dish/verb);
+    # captured filters must still produce a recommendation, not a clarify loop.
+    user = make_user(allergens=[])
+    fake = FakeExtractor([Slots(intent="unclear", spice="spicy", max_total=300)])
+    turn = agent.run_turn(user, {}, "something spicy under 300", fake)
+    assert turn["state"]["awaiting"] in ("confirm", "budget_ack")
+    assert len(turn["cart"]["items"]) == 1 and turn["cart"]["total"] <= 300
+    assert "Tell me a bit more" not in turn["reply"]
+
+
+def test_clarify_then_filter_only_followup_searches():
+    # Screenshot flow: vague -> clarify, then "something spicy under 300" (still
+    # labelled unclear by the extractor) must search using merged slots.
+    user = make_user(allergens=[])
+    fake = FakeExtractor([
+        Slots(intent="unclear"),
+        Slots(intent="unclear", spice="spicy", max_total=300),
+    ])
+    t1 = agent.run_turn(user, {}, "something nice", fake)
+    assert t1["state"]["awaiting"] == "clarify"
+    t2 = agent.run_turn(user, t1["state"], "something spicy under 300", fake)
+    assert t2["state"]["awaiting"] in ("confirm", "budget_ack")
+    assert len(t2["cart"]["items"]) == 1 and t2["cart"]["total"] <= 300
+
+
 def test_contextless_make_it_two_asks_clarifying_question():
     # Eval intent 11/18/... shape: "make it two" with an empty cart.
     user = make_user()

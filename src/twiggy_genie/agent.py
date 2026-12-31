@@ -542,7 +542,21 @@ def run_turn(user: dict, state: dict | None, text: str, extract_fn) -> dict:
         slots.spice, slots.diet, slots.max_total, slots.max_eta_minutes,
         slots.quantity, slots.allergens,
     ])
-    if slots.intent == "unclear" or (slots.intent == "order" and not _actionable):
+    # Extractors often label filter-only requests ("something spicy under 300")
+    # unclear even though the filters were captured correctly. Descriptive
+    # filters (spice/cuisine/diet/ETA/allergens/dish) make those searchable, so
+    # promote them to orders; quantity/budget alone still clarifies and merges
+    # on the next turn via pending_slots.
+    _promotable = any([
+        slots.dish_query, slots.cuisine, slots.restaurant_name, slots.dish_id,
+        slots.spice, slots.diet, slots.max_eta_minutes, slots.allergens,
+    ])
+    if slots.intent == "unclear" and _promotable:
+        slots.intent = "order"
+        slots_dump = slots.model_dump()
+    if (slots.intent == "unclear" and not _promotable) or (
+        slots.intent == "order" and not _actionable
+    ):
         return finish(_clarify(state, slots, trace, _msg(lang,
                                 en=("Tell me a bit more — what would you like to eat? Name a dish or cuisine, "
                                     "the quantity and your budget, and I'll find safe options."),
