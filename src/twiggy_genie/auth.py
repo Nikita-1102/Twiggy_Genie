@@ -96,13 +96,41 @@ def revoke_token(plain_token: str | None) -> bool:
 
 
 def update_profile(user_id: int, fields: dict) -> dict:
-    """Apply only whitelisted profile fields (values always parameterised)."""
+    """Apply only whitelisted profile fields (values always parameterised).
+
+    A REAL city change also clears the active cart and resets lat/lng
+    (unless explicitly supplied): a cart from the old city would otherwise
+    block every new-city add with CART_RESTAURANT_MISMATCH and show absurd
+    cross-city ETAs. Saving with the same city keeps the cart untouched.
+    """
     updates = {k: v for k, v in fields.items() if k in PROFILE_FIELDS}
     if not updates:
         return _get_user_by_id(user_id)
     assignments = ", ".join(f"{col} = %s" for col in updates)
     with get_connection() as conn:
         with conn.cursor(row_factory=dict_row) as cur:
+            cur.execute("SELECT city FROM users WHERE id = %s", (user_id,))
+            row = cur.fetchone()
+            city_changed = (
+                row is not None and "city" in updates
+                and updates["city"] is not None and updates["city"] != row["city"]
+            )
+            if city_changed:
+                for coord in ("lat", "lng"):
+                    if coord not in updates:
+                        updates[coord] = None
+                assignments = ", ".join(f"{col} = %s" for col in updates)
+                cur.execute(
+                    "SELECT id FROM carts WHERE user_id = %s AND status = 'ACTIVE'",
+                    (user_id,),
+                )
+                cart = cur.fetchone()
+                if cart is not None:
+                    cur.execute("DELETE FROM cart_items WHERE cart_id = %s", (cart["id"],))
+                    cur.execute(
+                        "UPDATE carts SET restaurant_id = NULL, updated_at = now() WHERE id = %s",
+                        (cart["id"],),
+                    )
             cur.execute(
                 f"UPDATE users SET {assignments} WHERE id = %s "
                 "RETURNING id, email, name, diet, allergens, city, address, lat, lng, budget, created_at",

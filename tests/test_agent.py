@@ -85,6 +85,28 @@ def test_groq_schema_is_strict_and_unavailable_without_keys():
         extract_slots("order dosa", {}, no_keys)
 
 
+def test_transient_gemini_503_retries_once_before_fallback(monkeypatch):
+    import httpx
+
+    from twiggy_genie import llm
+
+    calls = {"n": 0}
+
+    def flaky(text, context, settings):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            req = httpx.Request("POST", "https://generativelanguage.googleapis.com/x")
+            raise httpx.HTTPStatusError("503", request=req, response=httpx.Response(503, request=req))
+        return llm.ExtractResult(slots=Slots(intent="browse"), provider="gemini")
+
+    monkeypatch.setattr(llm, "_extract_gemini", flaky)
+    monkeypatch.setattr(llm, "_extract_groq", lambda *a: pytest.fail("fallback should not run"))
+    settings = Settings(database_url="postgresql://x/y", gemini_api_key="dummy", groq_api_key="dummy")
+    result = extract_slots("show me options", {}, settings)
+    assert calls["n"] == 2
+    assert result.slots.intent == "browse"
+
+
 # --- workflow -------------------------------------------------------------------
 
 def test_happy_path_waits_for_yes_then_places():
@@ -99,6 +121,260 @@ def test_happy_path_waits_for_yes_then_places():
     assert fake.calls == 1
     assert turn2["order"]["status"] == "PLACED" and turn2["order"]["total"] == 343
     assert turn2["state"]["awaiting"] is None
+
+
+def test_show_options_lists_without_adding():
+    user = make_user()
+    fake = FakeExtractor([Slots(intent="order", spice="spicy", max_total=400)])
+    turn = agent.run_turn(user, {}, "show spicy options under 400", fake)
+    assert "safe options" in turn["reply"] and "₹" in turn["reply"]
+    assert "Added:" not in turn["reply"]
+    assert turn["cart"]["items"] == []  # browse-only: nothing added
+    assert turn["state"]["awaiting"] is None
+    assert not any(t["tool"] == "add_to_cart" for t in turn["trace"])
+    assert any(t["tool"] == "search_dishes" for t in turn["trace"])
+
+
+def test_dont_add_just_show_options_keeps_cart_and_lists():
+    user = make_user()
+    fake = FakeExtractor([dosa_slots(), Slots(intent="deny")])
+    turn1 = agent.run_turn(user, {}, "order a dosa", fake)
+    assert turn1["cart"]["items"][0]["quantity"] == 1
+
+    # Mixed deny+browse wording must list options, not refuse and not add.
+    turn2 = agent.run_turn(user, turn1["state"], "no dont add just show me all the options", fake)
+    assert "safe options" in turn2["reply"]
+    assert [(i["dish_id"], i["quantity"]) for i in turn2["cart"]["items"]] == [("D0001", 1)]
+    assert turn2["state"]["awaiting"] is None  # pending confirmation dropped
+    assert not any(t["tool"] == "add_to_cart" for t in turn2["trace"])
+    assert orders.list_orders(user) == []
+
+
+def test_clear_cart_phrase_empties_everything_without_extraction():
+    user = make_user()
+    fake = FakeExtractor([dosa_slots()])
+    turn1 = agent.run_turn(user, {}, "order a dosa", fake)
+    assert turn1["cart"]["items"]
+    # Live bug: "cart khali kar do" asked which item to remove instead of
+    # clearing the whole cart. Empty queue: no extraction may happen.
+    turn2 = agent.run_turn(user, turn1["state"], "cart khali kar do", fake)
+    assert fake.calls == 1
+    assert turn2["cart"]["items"] == []
+    assert turn2["state"]["awaiting"] is None
+    assert "khali kar diya" in turn2["reply"]
+    assert orders.list_orders(user) == []
+
+
+def test_clear_cart_when_already_empty():
+    user = make_user()
+    turn = agent.run_turn(user, {}, "clear my cart", FakeExtractor([]))
+    assert turn["cart"]["items"] == []
+    assert "already empty" in turn["reply"]
+
+
+def test_remove_clarify_answer_removes_named_item_not_adds():
+    user = make_user()
+    fake = FakeExtractor([
+        dosa_slots(),
+        Slots(intent="remove_item"),  # ambiguous remove -> clarify asks which item
+        Slots(intent="order", dish_query="Mysore Masala Dosa"),  # extractor on bare "dosa"
+    ])
+    turn1 = agent.run_turn(user, {}, "order a dosa", fake)
+    turn2 = agent.run_turn(user, turn1["state"], "remove karo", fake)
+    assert turn2["state"]["awaiting"] == "clarify"
+    # Live bug: answering "dosa" was extracted as a fresh order and ADDED a
+    # second dosa instead of removing the cart item the user named.
+    turn3 = agent.run_turn(user, turn2["state"], "dosa", fake)
+    assert turn3["cart"]["items"] == []
+    assert not any(t["tool"] == "add_to_cart" for t in turn3["trace"])
+    assert orders.list_orders(user) == []
+
+
+def test_sweet_request_searches_desserts_cuisine():
+    user = make_user()
+    fake = FakeExtractor([Slots(intent="browse", dish_query="meethe")])
+    # Live bug: "aur kya hai meethe mein" searched the token "meethe" as a
+    # dish name and wrongly returned no safe options.
+    turn = agent.run_turn(user, {}, "aur kya hai meethe mein", fake)
+    assert "safe options" in turn["reply"] and "No safe options" not in turn["reply"]
+    assert any(s in turn["reply"] for s in ("Gulab Jamun", "Rasmalai"))
+    assert turn["cart"]["items"] == []
+
+
+def test_sweet_phrase_as_dish_query_still_searches_desserts():
+    user = make_user()
+    # Live variance: the extractor sometimes returns the WHOLE user phrase
+    # as dish_query; leftover stopwords must not zero the search.
+    fake = FakeExtractor([Slots(intent="browse", dish_query="aur kya hai meethe mein")])
+    turn = agent.run_turn(user, {}, "aur kya hai meethe mein", fake)
+    assert "safe options" in turn["reply"] and "No safe options" not in turn["reply"]
+    assert any(s in turn["reply"] for s in ("Gulab Jamun", "Rasmalai"))
+
+
+def test_order_something_sweet_adds_a_dessert():
+    user = make_user()
+    fake = FakeExtractor([Slots(intent="order", dish_query="something sweet")])
+    # Live bug: stripping only "sweet" left dish_query="something", which
+    # matched no dish and offered an unrelated broad alternative instead.
+    turn = agent.run_turn(user, {}, "order something sweet", fake)
+    expected = commerce.search_dishes(agent.effective_user(user, None, None), cuisine="Desserts")
+    assert turn["cart"]["items"][0]["dish_id"] == expected[0]["id"]
+    assert expected[0]["name"] in turn["reply"]
+
+
+def test_suggest_after_failed_browse_is_fresh_english_list():
+    user = make_user()
+    fake = FakeExtractor([
+        Slots(intent="browse", dish_query="ice coffee"),
+        Slots(intent="browse"),
+    ])
+    turn1 = agent.run_turn(user, {}, "ice coffee option near me", fake)
+    assert "No safe options match" in turn1["reply"]
+    # Live bug: English "what do you suggest" repeated the failed filter in
+    # Hinglish instead of giving a fresh English broad list.
+    turn2 = agent.run_turn(user, turn1["state"], "what do you suggest", fake)
+    assert turn2["reply"].startswith("Here are safe options (nothing added):")
+    assert turn2["cart"]["items"] == []
+
+
+def test_city_change_clears_cart_and_resets_coordinates():
+    user = make_user(city="Bengaluru")
+    auth.update_profile(user["id"], {"lat": 12.97, "lng": 77.59})
+    commerce.add_to_cart(user, "D0001", 1)
+    # Same-city save keeps the cart.
+    auth.update_profile(user["id"], {"city": "Bengaluru"})
+    assert commerce.get_cart(user)["items"]
+    # Live bug: changing city kept the old-city cart (ineligible, absurd ETA,
+    # every new-city add refused with CART_RESTAURANT_MISMATCH).
+    updated = auth.update_profile(user["id"], {"city": "Pune"})
+    assert updated["city"] == "Pune" and updated["lat"] is None and updated["lng"] is None
+    assert commerce.get_cart(updated)["items"] == []
+
+
+def test_browse_pick_from_previous_city_is_ignored():
+    user = make_user(city="Bengaluru")
+    fake = FakeExtractor([
+        Slots(intent="browse", cuisine="Desserts"),
+        Slots(intent="browse", cuisine="Desserts"),
+        Slots(intent="order", dish_query="Rasmalai"),
+    ])
+    turn1 = agent.run_turn(user, {}, "show me options for something sweet", fake)
+    blr_ids = [e["id"] for e in turn1["state"]["browse_options"]]
+    assert blr_ids and turn1["state"]["browse_city"] == "Bengaluru"
+    # Same client-held state, profile now Pune (no client reset): the stored
+    # Bengaluru list must never be picked from, and a number-pick with no
+    # current-city list must refuse instead of guessing a dish.
+    turn2 = agent.run_turn(dict(user, city="Pune"), turn1["state"],
+                           "option 2 cart mein add kar do", fake)
+    assert turn2["cart"]["items"] == []
+    assert "browse_options" not in turn2["state"]
+    # A fresh Pune browse + number-pick works normally.
+    turn3 = agent.run_turn(dict(user, city="Pune"), turn2["state"],
+                           "show me options for something sweet", fake)
+    assert turn3["state"]["browse_city"] == "Pune"
+    turn4 = agent.run_turn(dict(user, city="Pune"), turn3["state"],
+                           "option 2 cart mein add kar do", fake)
+    added_id = turn4["cart"]["items"][0]["dish_id"]
+    assert added_id not in blr_ids
+    assert agent._dish_rows([added_id])[added_id]["restaurant_city"] == "Pune"
+
+
+def _browse_turn(user, fake):
+    turn = agent.run_turn(user, {}, "show me options for something spicy under 400", fake)
+    assert turn["cart"]["items"] == []
+    assert len(turn["state"]["browse_options"]) > 5
+    return turn
+
+
+def test_browse_pick_by_number_adds_the_shown_item():
+    user = make_user()
+    fake = FakeExtractor([Slots(intent="browse", spice="spicy", max_total=400)])
+    turn1 = _browse_turn(user, fake)
+    expected = turn1["state"]["browse_options"][4]  # option 5 as shown
+    # Deterministic shortcut: the empty queue proves no extraction happens.
+    turn2 = agent.run_turn(user, turn1["state"], "option 5 cart mein add kar do", fake)
+    assert fake.calls == 1
+    assert turn2["cart"]["items"][0]["dish_id"] == expected["id"]
+    assert turn2["cart"]["items"][0]["quantity"] == 1
+    assert expected["name"] in turn2["reply"]
+    assert turn2["state"]["awaiting"] in ("confirm", "budget_ack")
+    assert "browse_options" not in turn2["state"]  # list consumed by the preview
+
+
+def test_browse_bare_add_number_is_option_not_quantity():
+    user = make_user()
+    fake = FakeExtractor([Slots(intent="browse", spice="spicy", max_total=400)])
+    turn1 = _browse_turn(user, fake)
+    expected = turn1["state"]["browse_options"][4]
+    # Live bug: "add 5" after a list was extracted as quantity 5 of the top hit.
+    turn2 = agent.run_turn(user, turn1["state"], "add 5", fake)
+    assert turn2["cart"]["items"][0]["dish_id"] == expected["id"]
+    assert turn2["cart"]["items"][0]["quantity"] == 1
+
+
+def test_browse_pick_out_of_range_adds_nothing():
+    user = make_user()
+    fake = FakeExtractor([Slots(intent="browse", spice="spicy", max_total=400)])
+    turn1 = _browse_turn(user, fake)
+    shown = len(turn1["state"]["browse_options"])
+    turn2 = agent.run_turn(user, turn1["state"], f"option {shown + 5} cart mein add kar do", fake)
+    assert turn2["cart"]["items"] == []
+    assert str(shown + 5) in turn2["reply"]
+    assert "isn't in that list" in turn2["reply"] or "us list me nahi hai" in turn2["reply"]
+    assert not any(t["tool"] == "add_to_cart" for t in turn2["trace"])
+    assert orders.list_orders(user) == []
+
+
+def test_number_pick_and_show_rest_without_list_never_mutate_cart():
+    user = make_user()
+    fake = FakeExtractor([])  # empty queue proves deterministic no-extraction
+    for text in ("add 2", "option 3 cart mein add kar do", "add 11", "add 0", "saare dikhao"):
+        turn = agent.run_turn(user, {}, text, fake)
+        assert turn["cart"]["items"] == []
+        assert ("No options were shown" in turn["reply"]
+                or "Abhi koi options nahi dikhaye" in turn["reply"]
+                or "No options list yet" in turn["reply"]
+                or "Abhi koi options list nahi" in turn["reply"])
+    assert fake.calls == 0
+
+
+def test_show_rest_keeps_the_same_list_and_numbering():
+    user = make_user()
+    fake = FakeExtractor([
+        Slots(intent="browse", spice="spicy", max_total=400),
+        Slots(intent="browse"),
+    ])
+    turn1 = _browse_turn(user, fake)
+    stored = turn1["state"]["browse_options"]
+    # Live bug: "saare 10 dikhao" re-ran a fresh broad search (different top 5).
+    turn2 = agent.run_turn(user, turn1["state"], "saare 10 dikhao", fake)
+    assert fake.calls == 1
+    assert "remaining safe options" in turn2["reply"]
+    assert f"6. {stored[5]['name']}" in turn2["reply"]
+    assert stored[5]["name"] in turn2["reply"] and stored[0]["name"] not in turn2["reply"].split("remaining")[1]
+    assert turn2["state"]["browse_shown"] == len(stored)
+    assert turn2["cart"]["items"] == []
+    # A fresh "show me all the options" is a new browse, not a repeat of the
+    # previously shown remainder.
+    turn3 = agent.run_turn(user, turn2["state"],
+                           "no dont add just show me all the options", fake)
+    assert "1. " in turn3["reply"]
+    assert turn3["state"]["browse_shown"] == 5
+
+
+def test_browse_with_new_filters_ignores_stale_dish_query():
+    user = make_user()
+    fake = FakeExtractor([
+        Slots(intent="browse", dish_query="ice coffee"),
+        Slots(intent="order", spice="spicy", max_total=400),
+    ])
+    turn1 = agent.run_turn(user, {}, "ice coffee option near me", fake)
+    assert "No safe options match" in turn1["reply"]
+    # Live bug: the stale "ice coffee" query was inherited into this new
+    # spicy browse, wrongly returning no options again.
+    turn2 = agent.run_turn(user, turn1["state"], "show me options for something spicy under 400", fake)
+    assert "safe options" in turn2["reply"] and "No safe options" not in turn2["reply"]
+    assert turn2["cart"]["items"] == []
 
 
 def test_vague_request_asks_one_clarifying_question():

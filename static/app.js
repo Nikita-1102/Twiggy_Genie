@@ -6,6 +6,7 @@ const traceListEl = $("trace-list");
 const cartBodyEl = $("cart-body");
 
 let agentState = {};
+let currentCity = null;
 let currentTrace = [];
 let abortController = null;
 let trackingSource = null;
@@ -261,6 +262,7 @@ function showAuthView(statusText) {
 }
 
 function fillProfile(user) {
+  currentCity = user.city || null;
   $("profile-toggle").textContent = `👤 ${profileLabel(user)} ▾`;
   $("profile-summary").textContent = `${user.email} · ${user.diet} · ${user.city || "no city"}`;
   $("profile-name").value = user.name || "";
@@ -321,9 +323,20 @@ async function onProfileSubmit(ev) {
   const budget = intOrNull($("profile-budget").value);
   if (budget !== null) payload.budget = budget;
   try {
+    const cityChanged = Boolean(payload.city) && payload.city !== currentCity;
     const user = await apiJson("/api/profile", { method: "PATCH", body: JSON.stringify(payload) });
-    $("profile-status").textContent = "Profile save ho gaya.";
-    fillProfile(user);
+    if (cityChanged) {
+      // Server cleared the old-city cart; drop client-held browse/pending
+      // state too so Bengaluru lists can never be picked/shown again.
+      agentState = {};
+      updateQuickActions();
+      $("profile-status").textContent = "Profile save ho gaya. City badal gayi — cart khaali kar diya gaya hai.";
+      fillProfile(user);
+      await refreshCart();
+    } else {
+      $("profile-status").textContent = "Profile save ho gaya.";
+      fillProfile(user);
+    }
   } catch (err) {
     $("profile-status").textContent = err.message;
   }

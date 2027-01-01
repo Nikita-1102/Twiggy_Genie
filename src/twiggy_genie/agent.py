@@ -56,6 +56,11 @@ _ENGLISH_TOKENS = {
     "confirm", "please", "the", "a", "an", "something",
     "order", "track", "cancel", "remove", "change", "make", "it", "under",
     "for", "with", "without", "my", "me", "i", "want", "need", "give",
+    # Common English phrasing ("what do you suggest") must read as English,
+    # not fall back to the previous turn's language.
+    "what", "do", "you", "suggest", "suggests", "recommend", "is", "are",
+    "there", "else", "show", "list", "tell", "available", "some", "any",
+    "would", "like", "eat", "food",
 }
 
 
@@ -71,6 +76,145 @@ _USUAL_PHRASES = (
 def _is_usual_request(text: str | None) -> bool:
     t = re.sub(r"\s+", " ", (text or "").lower())
     return any(p in t for p in _USUAL_PHRASES)
+
+
+# Browse-only requests ("show me options", "options dikhao"): the user wants a
+# list, NOT an add. Deterministic in code (not prompt-only), and it overrides a
+# deny/order classification — "no dont add, just show me all the options" must
+# list options, never add to cart and never just refuse.
+_BROWSE_RE = re.compile(
+    r"\b(show|list|display|batao|dikhao|bataiye|dikhaiye)\b[^.!?]{0,60}\boptions?\b"
+    r"|\boptions?\b[^.!?]{0,30}\b(dikhao|batao|show)\b"
+    r"|\bwhat are (my|the) options\b"
+    r"|\b(saare|sare|all) options\b"
+    r"|\bwhat do you (suggest|recommend)\b"
+    r"|\b(suggest|recommend)\b"
+    r"|\bwhat else\b"
+    r"|\baur kya hai\b"
+    r"|\bwhat (is|are) there\b"
+)
+
+# A suggestion request ("what do you suggest") asks for a FRESH broad list,
+# never the previous (possibly failed) search repeated.
+_SUGGEST_RE = re.compile(
+    r"\b(suggest|recommend)\b|\bwhat else\b|\baur kya hai\b|\bwhat do you\b"
+)
+
+
+def _is_suggest_request(text: str | None) -> bool:
+    return bool(_SUGGEST_RE.search(_match_text(text)))
+
+
+# Sweet-category words ("meethe mein", "something sweet", "mithai") are not
+# dish-name tokens in the dataset — they map to the Desserts cuisine, or
+# every such search wrongly returns zero results.
+_SWEET_WORDS = {
+    "meethe", "meetha", "meethi", "sweet", "sweets", "dessert", "desserts",
+    "mithai",
+}
+
+
+def _apply_sweet_cuisine(slots: Slots, text: str | None) -> None:
+    haystacks = [_match_text(text), (slots.dish_query or "").lower(), (slots.cuisine or "").lower()]
+    if not any(w in _SWEET_WORDS for h in haystacks for w in re.findall(r"[a-z]+", h)):
+        return
+    _cuisine_alias = slots.cuisine is not None and (
+        slots.cuisine.strip().lower() in _SWEET_WORDS
+        or "dessert" in slots.cuisine.lower() or "sweet" in slots.cuisine.lower()
+    )
+    if slots.cuisine is None or _cuisine_alias:
+        # Strip sweet words AND generic filler/stopwords: extractors variously
+        # return "meethe", "something sweet", or the WHOLE phrase
+        # "aur kya hai meethe mein" as dish_query — every leftover token
+        # would be AND-matched against dish names and match nothing.
+        _strip = _SWEET_WORDS | {
+            "something", "kuch", "kuchh", "anything", "some", "any", "dish",
+            "dishes", "khana", "khaana", "food", "item", "items", "option",
+            "options", "aur", "kya", "hai", "hain", "mein", "me", "what", "is",
+            "are", "there", "else", "in", "ka", "ki", "ke", "ko", "se", "bhi",
+            "yeh", "woh", "ya", "or", "and", "please",
+        }
+        kept = [t for t in re.split(r"\s+", (slots.dish_query or "").strip().lower()) if t and t.strip(".,") not in _strip]
+        if not kept or _cuisine_alias:
+            slots.cuisine = "Desserts"
+        slots.dish_query = " ".join(kept) or None
+
+
+def _is_browse_request(text: str | None) -> bool:
+    t = re.sub(r"['’]", "", (text or "").lower())
+    t = re.sub(r"[\s,.!]+", " ", t).strip()
+    return bool(_BROWSE_RE.search(t))
+
+
+def _match_text(text: str | None) -> str:
+    t = re.sub(r"['’]", "", (text or "").lower())
+    return re.sub(r"[\s,.!]+", " ", t).strip()
+
+
+# Picking a shown browse option by number ("option 5 cart mein add kar do",
+# "add 5", "add the 2nd one"): deterministic, never left to the extractor —
+# live, "add 5" after a list was read as quantity 5 of the top hit.
+_BROWSE_PICK_RES = (
+    re.compile(r"\b(?:option|options|number|item|dish)\s*#\s*(\d{1,2})\b"),
+    re.compile(r"\b(?:option|options|number|item|dish)\s+(\d{1,2})(?:st|nd|rd|th)?\b"),
+    re.compile(r"\b(\d{1,2})(?:st|nd|rd|th)\s+(?:one|option|item|dish|wala|wali)\b"),
+    re.compile(r"\b(\d{1,2})\s+(?:wala|wali)\b[^.!?]{0,40}\badd\b"),
+    re.compile(r"\badd\b[^.!?]{0,40}\b(\d{1,2})\s+(?:wala|wali)\b"),
+    re.compile(r"\badd\s+(?:the\s+)?(\d{1,2})(?:st|nd|rd|th)\s+one\b"),
+    re.compile(r"\b(\d{1,2})\s+add\b"),
+    re.compile(r"^(?:please\s+)?add\s+(?:the\s+)?#?(\d{1,2})(?:st|nd|rd|th)?(?:\s+one)?(?:\s+please)?$"),
+)
+
+# "Show the rest/all of that same list" ("saare 10 dikhao", "baki dikhao"):
+# must re-show the stored browse results, not a fresh (re-ranked) search.
+_SHOW_REST_RE = re.compile(
+    r"\b(saare|sare|all|baki|baaki|baaqi|remaining|rest)\b[^.!?]{0,30}\b(dikhao|dikhaiye|show|batao|bataiye)\b"
+    r"|\b(dikhao|dikhaiye|show|batao)\b[^.!?]{0,30}\b(saare|sare|all|baki|baaki|baaqi|remaining|rest)\b"
+    r"|\bshow\s+(?:me\s+)?all\b"
+)
+
+
+def _browse_pick_number(text: str | None) -> int | None:
+    t = _match_text(text)
+    for rx in _BROWSE_PICK_RES:
+        m = rx.search(t)
+        if m:
+            return int(m.group(1))
+    return None
+
+
+def _is_show_rest_request(text: str | None) -> bool:
+    return bool(_SHOW_REST_RE.search(_match_text(text)))
+
+
+# "Clear the whole cart" ("cart khali kar do", "clear my cart"): remove-all,
+# never a which-item clarification. Deterministic, before extraction.
+_CLEAR_CART_RE = re.compile(
+    r"\b(clear|empty|khali)\b[^.!?]{0,30}\bcart\b"
+    r"|\bcart\b[^.!?]{0,30}\b(clear|empty|khali|saaf)\b"
+    r"|\b(saara|sara|pura|poora|all|everything)\b[^.!?]{0,20}\bcart\b"
+    r"|\b(remove|hatao|hata|delete)\b[^.!?]{0,30}\b(everything|all)\b[^.!?]{0,20}\bcart\b"
+)
+
+
+def _is_clear_cart_request(text: str | None) -> bool:
+    return bool(_CLEAR_CART_RE.search(_match_text(text)))
+
+
+def _has_search_filters(slots: Slots) -> bool:
+    return any([
+        slots.dish_query, slots.cuisine, slots.restaurant_name, slots.dish_id,
+        slots.spice, slots.diet, slots.max_total, slots.max_eta_minutes,
+        slots.allergens,
+    ])
+
+
+def _browse_lines(items: list[dict], start: int = 1) -> str:
+    return "\n".join(
+        f"{i}. {r.get('name', '')} — {r.get('restaurant_name', '')} "
+        f"(₹{r.get('price', '?')}, ~{r.get('eta_minutes', '?')} min)"
+        for i, r in enumerate(items, start)
+    )
 
 
 def _dish_rows(dish_ids: list[str]) -> dict[str, dict]:
@@ -199,6 +343,13 @@ def _budget_reason(total: int, user: dict) -> tuple[str, str]:
 
 
 def _preview_and_ask(eff: dict, state: dict, trace: list, prefix: str, cart: dict, lang: str = "en") -> str:
+    # The conversation now moves to the cart preview: a stored browse list's
+    # numbers no longer refer to anything the user is being asked about.
+    state.pop("browse_options", None)
+    state.pop("browse_slots", None)
+    state.pop("browse_shown", None)
+    state.pop("browse_failed", None)
+    state.pop("browse_city", None)
     try:
         preview = orders.preview_order(eff, acknowledge_budget=False)
     except CommerceError as exc:
@@ -491,6 +642,127 @@ def run_turn(user: dict, state: dict | None, text: str, extract_fn) -> dict:
         prefix = _msg(lang, en=f"Your usual added: {combo}. ", hinglish=f"Tumhara usual add kar diya: {combo}. ")
         return finish(_preview_and_ask(eff, state, trace, prefix, cart, lang))
 
+    # Clear-the-whole-cart (deterministic, no extraction): "cart khali kar do"
+    # empties every item and drops any pending confirmation/proposal.
+    if _is_clear_cart_request(text):
+        eff = effective_user(user, None, None)
+        cart_now = _safe_cart(user)
+        if not cart_now.get("items"):
+            _trace(trace, "decide", "ok", "cart_clear_empty")
+            state["awaiting"] = None
+            return finish(_msg(lang,
+                               en="Your cart is already empty.",
+                               hinglish="Cart pehle se khaali hai."))
+        try:
+            cart = cart_now
+            for _item in list(cart_now["items"]):
+                cart = commerce.update_cart_item(eff, _item["dish_id"], 0)
+                _trace(trace, "update_cart_item", "ok", f"dish_id={_item['dish_id']} qty=0")
+        except CommerceError as exc:
+            _trace(trace, "update_cart_item", "error", exc.code)
+            state["awaiting"] = None
+            return finish(_msg(lang,
+                               en=f"Could not clear your cart ({exc.code}): {exc.message}",
+                               hinglish=f"Cart khali nahi kar paya ({exc.code}): {exc.message}"))
+        state["awaiting"] = None
+        state.pop("pending_slots", None)
+        state.pop("proposed_dish_id", None)
+        state.pop("preview_signature", None)
+        state.pop("browse_options", None)
+        state.pop("browse_slots", None)
+        state.pop("browse_shown", None)
+        state.pop("browse_failed", None)
+        state.pop("browse_city", None)
+        return finish(_msg(lang,
+                           en="Cart cleared — your cart is empty.",
+                           hinglish="Cart khali kar diya — cart khaali hai."))
+
+    # Browse-list follow-ups (deterministic, no extraction): "saare 10 dikhao"
+    # re-shows the SAME stored list (6..end, original numbering), and picking
+    # by number ("option 5 cart mein add kar do", "add 5") adds exactly the
+    # shown item — never a fresh search, never an unrelated safe alternative.
+    _stored_browse = state.get("browse_options")
+    if (isinstance(_stored_browse, list)
+            and state.get("browse_city") not in (None, user.get("city"))):
+        # Stored list belongs to the previous city (profile changed without
+        # the client resetting state): never pick/show it again.
+        for _k in ("browse_options", "browse_slots", "browse_shown", "browse_failed", "browse_city"):
+            state.pop(_k, None)
+        _stored_browse = None
+    # Number-pick and show-rest shortcuts must NEVER reach the LLM when no
+    # list is active: "add 2" with no browse list was being read as quantity 2
+    # of a random top hit, and "add 11"/"add 0" after a preview mutated cart
+    # quantity instead of refusing an out-of-range option number.
+    if (_is_show_rest_request(text) and not _is_browse_request(text)
+            and not isinstance(_stored_browse, list)):
+        _trace(trace, "decide", "ok", "browse_show_rest_no_list")
+        return finish(_msg(lang,
+                           en="No options list yet — tell me what you'd like to eat and I'll show you safe options.",
+                           hinglish="Abhi koi options list nahi hai — kya khana hai batao, main safe options dikhata hoon."))
+    _pick = _browse_pick_number(text)
+    if _pick is not None and not isinstance(_stored_browse, list):
+        _trace(trace, "decide", "ok", "browse_pick_no_list")
+        return finish(_msg(lang,
+                           en="No options were shown just now, so I can't pick by number — tell me the dish name and I'll check it.",
+                           hinglish="Abhi koi options nahi dikhaye the, isliye number se nahi chun sakta — dish ka naam batao, main check karta hoon."))
+
+    if isinstance(_stored_browse, list):
+        _stored_browse = [e for e in _stored_browse
+                          if isinstance(e, dict) and e.get("id") and e.get("name")]
+        if (_is_show_rest_request(text) and not _is_browse_request(text)
+                and _stored_browse):
+            _shown = state.get("browse_shown")
+            _from = _shown if isinstance(_shown, int) and 0 < _shown <= len(_stored_browse) else 5
+            if _from >= len(_stored_browse):
+                _trace(trace, "decide", "ok", "browse_show_rest_none_left")
+                state.pop("browse_shown", None)
+                return finish(_msg(lang,
+                                   en="Those were all the safe options I found — nothing was added. Tell me which one you want and I'll add it.",
+                                   hinglish="Yehi saare safe options the jo mujhe mile — kuch add nahi kiya. Batao kaunsi chahiye, main add kar dunga."))
+            _rest = _stored_browse[_from:]
+            state["browse_shown"] = len(_stored_browse)
+            state["awaiting"] = None
+            _trace(trace, "search_dishes", "ok", f"count={len(_stored_browse)}")
+            _trace(trace, "decide", "ok", f"browse_show_rest count={len(_rest)}")
+            return finish(_msg(lang,
+                               en="Here are the remaining safe options (nothing added):\n"
+                                  + _browse_lines(_rest, _from + 1)
+                                  + f"\nShowing options {_from + 1} to {len(_stored_browse)} of {len(_stored_browse)} safe options. "
+                                  + "Tell me which one you want and I'll add it.",
+                               hinglish="Ye rahe baki safe options (kuch add nahi kiya):\n"
+                                        + _browse_lines(_rest, _from + 1)
+                                        + f"\n{len(_stored_browse)} safe options me se options {_from + 1} se {len(_stored_browse)} dikha raha hoon. "
+                                        + "Batao kaunsi chahiye, main add kar dunga."))
+        if _pick is not None:
+            if not _stored_browse:
+                _trace(trace, "decide", "ok", "browse_pick_no_list")
+                return finish(_msg(lang,
+                                   en="No options were shown just now, so I can't pick by number — tell me the dish name and I'll check it.",
+                                   hinglish="Abhi koi options nahi dikhaye the, isliye number se nahi chun sakta — dish ka naam batao, main check karta hoon."))
+            if not 1 <= _pick <= len(_stored_browse):
+                _trace(trace, "decide", "ok", "browse_pick_out_of_range")
+                return finish(_msg(lang,
+                                   en=f"I only showed {len(_stored_browse)} options — option {_pick} isn't in that list. Tell me a number from 1 to {len(_stored_browse)} or the dish name.",
+                                   hinglish=f"Maine sirf {len(_stored_browse)} options dikhaye hain — option {_pick} us list me nahi hai. 1 se {len(_stored_browse)} ke beech ka number ya dish ka naam batao."))
+            _chosen = _stored_browse[_pick - 1]
+            _browse_slots = _slots_from_state(state.get("browse_slots"))
+            eff = effective_user(user,
+                                 _browse_slots.diet if _browse_slots else None,
+                                 _browse_slots.allergens if _browse_slots else [])
+            try:
+                cart = commerce.add_to_cart(eff, _chosen["id"], 1)
+                _trace(trace, "add_to_cart", "ok", f"dish_id={_chosen['id']}")
+            except CommerceError as exc:
+                _trace(trace, "add_to_cart", "error", exc.code)
+                return finish(_msg(lang,
+                                   en=f"Could not add option {_pick} ({exc.code}): {exc.message} "
+                                      "If something else is already in your cart, clear it and try again.",
+                                   hinglish=f"Option {_pick} add nahi kar paya ({exc.code}): {exc.message} "
+                                            "Cart me pehle se kuch aur hai to use clear karke dobara try karo."))
+            prefix = _msg(lang, en=f"Added: {_chosen['name']} x1 (₹{_chosen.get('price', '?')}). ",
+                          hinglish=f"Add kar diya: {_chosen['name']} x1 (₹{_chosen.get('price', '?')}). ")
+            return finish(_preview_and_ask(eff, state, trace, prefix, cart, lang))
+
     # 1. Understand: structured extraction only.
     cart_now = _safe_cart(user)
     context = {
@@ -510,14 +782,95 @@ def run_turn(user: dict, state: dict | None, text: str, extract_fn) -> dict:
             if getattr(slots, f) is None and getattr(prev, f) is not None:
                 setattr(slots, f, getattr(prev, f))
         slots.allergens = sorted(set(slots.allergens) | set(prev.allergens))
+        # Answering a remove/edit clarification ("which item?" -> "dosa") must
+        # keep THAT intent: the extractor labels a bare dish name "order",
+        # which would ADD the named item instead of removing/editing it. An
+        # explicit add/order verb means the user changed their mind — keep the
+        # extracted intent then.
+        if prev.intent in ("remove_item", "edit_quantity") and slots.intent in ("order", "unclear"):
+            _words = set(_match_text(text).split())
+            if not (_words & {"add", "order", "lao", "mangwao", "book"}):
+                slots.intent = prev.intent
         if slots.intent == "unclear" and (slots.dish_query or slots.cuisine or slots.restaurant_name):
             slots.intent = "order"
+        slots_dump = slots.model_dump()
+
+    # Sweet-category requests ("meethe mein", "something sweet") search the
+    # Desserts cuisine, not a dish-name token that matches nothing.
+    _apply_sweet_cuisine(slots, text)
+
+    # Browse-only override (deterministic): an explicit "show/list options"
+    # request lists safe options and adds nothing, whatever the extractor
+    # labelled it (order/deny/unclear).
+    if _is_browse_request(text) and slots.intent in ("order", "browse", "confirm", "deny", "unclear"):
+        slots.intent = "browse"
+    # A filter-less browse ("...just show me all the options") inherits the
+    # previous turn's search. A browse WITH its own filters never inherits
+    # the previous dish/filters: inheriting a stale dish_query ("ice coffee")
+    # into a fresh "spicy under 400" browse wrongly returned no options.
+    if (slots.intent == "browse" and not _has_search_filters(slots)
+            and not state.get("browse_failed") and not _is_suggest_request(text)):
+        pending_browse = _slots_from_state(state.get("pending_slots"))
+        if pending_browse is not None:
+            for f in ("dish_query", "cuisine", "restaurant_name", "spice", "diet", "max_total", "max_eta_minutes", "quantity", "dish_id"):
+                if getattr(slots, f) is None and getattr(pending_browse, f) is not None:
+                    setattr(slots, f, getattr(pending_browse, f))
+            slots.allergens = sorted(set(slots.allergens) | set(pending_browse.allergens))
+    if slots.intent == "browse":
         slots_dump = slots.model_dump()
 
     # 2. Merge constraints with the trusted profile (only ever tightens).
     eff = effective_user(user, slots.diet, slots.allergens)
 
     # 3. Decide.
+    if slots.intent == "browse":
+        # List safe options only: search with the same guardrails, add nothing,
+        # place nothing, and drop any pending confirmation (a stray later
+        # "yes" must not place the pre-browse cart).
+        min_spice_b, max_spice_b = commerce.spice_filter_for(slots.spice)
+        browse_results = commerce.search_dishes(
+            eff, query=slots.dish_query, cuisine=slots.cuisine,
+            min_spice=min_spice_b, max_spice=max_spice_b,
+            max_price=slots.max_total if (slots.max_total or 0) > 0 else None,
+            max_eta_minutes=slots.max_eta_minutes,
+        )
+        if slots.dish_id:
+            browse_results.sort(key=lambda r: r["id"] != slots.dish_id)
+        if slots.restaurant_name:
+            matched_b = [r for r in browse_results
+                         if slots.restaurant_name.lower() in (r.get("restaurant_name") or "").lower()]
+            if matched_b:
+                browse_results = matched_b
+        _trace(trace, "search_dishes", "ok", f"count={len(browse_results)}")
+        _trace(trace, "decide", "ok", f"browse_options count={len(browse_results)}")
+        state["awaiting"] = None
+        state["pending_slots"] = slots_dump
+        # Remember the shown list verbatim so "saare 10 dikhao" shows its
+        # remainder and "option 5 add kar do" picks the item the user saw.
+        state["browse_options"] = [
+            {"id": r["id"], "name": r["name"], "restaurant_name": r["restaurant_name"],
+             "price": r["price"], "eta_minutes": r["eta_minutes"]}
+            for r in browse_results
+        ]
+        state["browse_slots"] = slots_dump
+        state["browse_shown"] = min(5, len(browse_results))
+        state["browse_failed"] = len(browse_results) == 0
+        state["browse_city"] = eff.get("city") or user.get("city")
+        if not browse_results:
+            return finish(_msg(lang,
+                               en="No safe options match that in your city — try different filters (dish, cuisine, spice, budget)? Nothing was added.",
+                               hinglish="Un filters par tumhari city me koi safe option nahi mila — kuch aur try karo (dish, cuisine, spice, budget)? Kuch add nahi kiya."))
+        shown = browse_results[:5]
+        lines = _browse_lines(shown, 1)
+        more = _msg(lang,
+                    en=f"\nShowing top {len(shown)} of {len(browse_results)} safe options. ",
+                    hinglish=f"\n{len(browse_results)} safe options me se top {len(shown)} dikha raha hoon. ")
+        return finish(_msg(lang,
+                           en="Here are safe options (nothing added):\n" + lines + more
+                              + "Tell me which one you want and I'll add it.",
+                           hinglish="Ye rahe safe options (kuch add nahi kiya):\n" + lines + more
+                                    + "Batao kaunsi chahiye, main add kar dunga."))
+
     if slots.intent == "confirm":
         if state.get("awaiting") in ("confirm", "budget_ack"):
             eff = _effective_from_state(user, state)
@@ -745,6 +1098,9 @@ def run_turn(user: dict, state: dict | None, text: str, extract_fn) -> dict:
                 "If something else is already in your cart, clear it and try again."),
             hinglish=(f"Add nahi kar paya ({exc.code}): {exc.message} "
                       "Cart me pehle se kuch aur hai to use clear karke dobara try karo.")))
+    # Remember these filters so a follow-up "just show me all the options"
+    # (which extracts no filters of its own) can still list matching options.
+    state["pending_slots"] = slots.model_dump()
     prefix = _msg(lang, en=f"Added: {chosen['name']} x{qty} (₹{chosen['price']}). ",
                   hinglish=f"Add kar diya: {chosen['name']} x{qty} (₹{chosen['price']}). ")
     return finish(_preview_and_ask(eff, state, trace, prefix, cart, lang))
